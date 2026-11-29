@@ -156,6 +156,38 @@ describe("E2E: multi-account", () => {
     }
   }, 60_000);
 
+  test("a rewritten password reaches a running account without toggling is_active", async () => {
+    const email = `e2e-newpass-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
+    createdEmails.push(email);
+    const accountId = await insertAccount(email, env.MAIL_PASSWORD);
+
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema));
+    try {
+      await orchestrator.start();
+      const stateOf = () =>
+        orchestrator.getStatus().accounts.find((a) => a.accountId === accountId)?.state;
+      await waitFor(() => stateOf() === "active", { timeout: 30_000, interval: 250 });
+
+      // The open connection still works, so only a restart can notice that the stored
+      // password is now one the server refuses: nothing else rereads the row until the
+      // next periodic sync, minutes away.
+      await pgSql`
+        UPDATE accounts SET imap_password = ${encryptPassword("refused-by-the-server")}
+        WHERE id = ${accountId}
+      `;
+      await waitFor(() => stateOf() === "error", { timeout: 15_000, interval: 250 });
+
+      // And back: the retry rereads the row on its own backoff, the restart does not wait.
+      await pgSql`
+        UPDATE accounts SET imap_password = ${encryptPassword(env.MAIL_PASSWORD)}
+        WHERE id = ${accountId}
+      `;
+      await waitFor(() => stateOf() === "active", { timeout: 15_000, interval: 250 });
+    } finally {
+      await Promise.race([orchestrator.stop(), new Promise<void>((r) => setTimeout(r, 15_000))]);
+    }
+  }, 90_000);
+
   test("invalid account credentials error while a valid account syncs normally", async () => {
     const suffix = randomUUID().slice(0, 8);
     const validEmail = `e2e-eriso-valid-${suffix}@${env.TEST_DOMAIN}`;
