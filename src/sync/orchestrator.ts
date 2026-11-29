@@ -25,6 +25,7 @@ export interface OrchestratorStatus {
 
 export class Orchestrator {
   private accounts = new Map<string, AccountSync>();
+  private accountChanges = new Map<string, Promise<void>>();
   private subscriber: Subscriber | null = null;
   private outboundProcessor: OutboundProcessor | null = null;
   private outboxProcessor: OutboxProcessor | null = null;
@@ -104,11 +105,13 @@ export class Orchestrator {
 
     this.subscriber.notifications.on("postimap_events", (payload) => {
       if (typeof payload !== "object" || payload === null) return;
-      const event = payload as { type?: string; account_id?: string };
+      const event = payload as { type?: string; account_id?: string; changed?: string[] };
       if (event.type !== "account" || !event.account_id) return;
-      this.onAccountChange(event.account_id).catch((err) => {
-        log.error({ err, accountId: event.account_id }, "Failed to handle account change");
-      });
+      const accountId = event.account_id;
+      const loginChanged = (event.changed ?? []).some(
+        (column) => column === "imap_user" || column === "imap_password",
+      );
+      this.enqueueAccountChange(accountId, loginChanged);
     });
 
     this.subscriber.notifications.on("postimap_commands", (payload) => {
@@ -209,7 +212,27 @@ export class Orchestrator {
     await accountSync.requestSync();
   }
 
-  private async onAccountChange(accountId: string): Promise<void> {
+  /**
+   * Handlers for one account run one after another. Each re-reads the row, so a restart
+   * and an is_active toggle arriving together cannot interleave their stop/start steps
+   * and leave two syncs (or none) for the account.
+   */
+  private enqueueAccountChange(accountId: string, loginChanged: boolean): void {
+    const previous = this.accountChanges.get(accountId) ?? Promise.resolve();
+    const next = previous
+      .then(() => this.onAccountChange(accountId, loginChanged))
+      .catch((err) => {
+        log.error({ err, accountId }, "Failed to handle account change");
+      })
+      .finally(() => {
+        if (this.accountChanges.get(accountId) === next) this.accountChanges.delete(accountId);
+      });
+    this.accountChanges.set(accountId, next);
+  }
+
+  private async onAccountChange(accountId: string, loginChanged: boolean): Promise<void> {
+    if (!this.running) return;
+
     // Re-read the account from PG
     const account = await this.db
       .selectFrom("accounts")
@@ -240,9 +263,15 @@ export class Orchestrator {
         await existing.stop();
         this.accounts.delete(accountId);
         await this.startAccount(accountId);
+      } else if (loginChanged) {
+        // The running sync holds a connection opened with the old login. A new start
+        // reads the row again, and re-encrypts a plaintext password on the way.
+        log.info({ accountId }, "IMAP login changed, restarting sync");
+        await existing.stop();
+        this.accounts.delete(accountId);
+        await this.startAccount(accountId);
       }
       // Account already exists and is syncing/active — ignore state-only updates.
-      // Only restart when credentials actually change (handled by is_active toggle above).
     } else {
       // Account deactivated
       if (existing) {
