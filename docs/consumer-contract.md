@@ -51,7 +51,8 @@ IMAP/SMTP credentials and connection state for one mailbox.
 |---|---|---|
 | `id` | insert | UUID, generated if omitted |
 | `name` | insert, update | unique display name |
-| `imap_host`, `imap_port`, `imap_user` | insert | |
+| `imap_host`, `imap_port` | insert | a different server is a different mailbox: the mirrored UIDs and folder state mean nothing against it, so pointing an account elsewhere means deleting it and adding a new one |
+| `imap_user` | insert, update | the login of the same mailbox, for a provider that renamed it; see [Changing the IMAP login](#changing-the-imap-login) |
 | `imap_password` | insert, update | see [Credentials](#credentials) |
 | `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` | insert, update | optional; required for outbox send |
 | `is_active` | insert, update | set `false` to pause sync without deleting the account |
@@ -98,6 +99,26 @@ in-flight sync at that moment fails harmlessly against the already-removed rows.
 Available from service version `1.0.1` (`postimap_info.service_version`); the contract
 version is unchanged, since granting a new permission breaks nothing a consumer already
 does.
+
+**Changing the IMAP login.** When a provider renames the login of a mailbox, update
+`imap_user` (and `imap_password` if it changed with it) instead of deleting the account:
+
+```sql
+UPDATE accounts SET imap_user = $2 WHERE id = $1;
+```
+
+A running account restarts its sync on its own when `imap_user` or `imap_password` is
+written, so the next connection uses the new login; no `is_active` toggle is needed. The
+mirror is kept, and so is anything queued for the server. An outbox row without
+`from_addr` is sent from the new `imap_user`.
+
+This is for a renamed login of the *same* mailbox. If the new login reaches a different
+one, PostIMAP does not notice by itself: each folder is checked against the server's
+`UIDVALIDITY` on its next sync, and a folder whose value differs is wiped and re-mirrored
+from the server. A different mailbox usually has different values, but nothing guarantees
+it, which is why a different mailbox belongs in a new account.
+
+Available from service version `1.12.0`; the contract version is unchanged.
 
 ### `folders`
 
@@ -366,11 +387,13 @@ corrupt stored credentials the way an unversioned format would.
 
 **When the encryption actually happens.** PostIMAP rewrites an account's plaintext
 credentials to format `0x01` when it starts syncing that account -- on service startup,
-when a new account is picked up, and whenever a disabled account is re-activated. So a
-credential is at rest in plaintext between the `INSERT`/`UPDATE` that writes it and the
-next start of that account, and it stays plaintext for as long as an account is inactive.
-A credential rewritten on an account that is already running is not re-encrypted (and not
-used to reconnect) until that account restarts; toggle `is_active` to force one.
+when a new account is picked up, whenever a disabled account is re-activated, and when
+`imap_user` or `imap_password` is written on a running account, which restarts that
+account's sync. So a credential is at rest in plaintext between the `INSERT`/`UPDATE` that
+writes it and the next start of that account, and it stays plaintext for as long as an
+account is inactive. `smtp_user` and `smtp_password` are read for every send, so a new
+value is used by the next one; a rewritten `smtp_password` is re-encrypted at the next
+start of the account.
 
 With no `encryption_key` configured, nothing is ever rewritten and credentials stay in
 whatever format they were written in.
@@ -405,7 +428,7 @@ anything that isn't).
 | `folder_id` | present for message and folder events. On a move this is the destination |
 | `old_folder_id` | the folder a message was moved out of. Present only on a message update whose `changed` includes `folder_id`, and omitted entirely otherwise |
 | `origin` | `"sync"` when PostIMAP made the write, `"app"` when a consumer did |
-| `changed` | which columns changed, for `op = "update"`. Message, folder and account insert/delete payloads omit the key; an outbox insert carries it as `null`. Test it for truthiness rather than presence |
+| `changed` | which columns changed, for `op = "update"`. Message, folder and account insert/delete payloads omit the key; an outbox insert carries it as `null`. Test it for truthiness rather than presence. For an account it is a subset of `is_active`, `state`, `name`, `imap_user`, `imap_password`; the last two name a column a consumer wrote (never its value) and are not reported for PostIMAP's own re-encryption of a password |
 
 Only a bounded set of columns fires an update event per type -- the ones a UI plausibly
 needs to react to. High-frequency internal bookkeeping (folder `uidvalidity`/`uidnext`,
