@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-29
+
 ### Added
 - A consumer can `UPDATE accounts.imap_user`, for a provider that renamed the login of a mailbox, without deleting the account and its mirror. `imap_host` and `imap_port` stay insert-only.
 - Account events report `imap_user` and `imap_password` in `changed` when a consumer writes them (names only).
