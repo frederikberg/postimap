@@ -294,6 +294,28 @@ describe("postimap_events: accounts", () => {
     expect(eventsOfType("account")[0].changed).toEqual(["is_active"]);
   });
 
+  test("UPDATE imap_user and imap_password report their names, never values", async () => {
+    await pgSql`
+      UPDATE accounts SET imap_user = 'renamed@test.local', imap_password = ${Buffer.from("new-pass")}
+      WHERE id = ${accountId}
+    `;
+    await waitFor(() => eventsOfType("account").length > 0);
+    const event = eventsOfType("account")[0];
+    expect([...(event.changed ?? [])].sort()).toEqual(["imap_password", "imap_user"]);
+    expect(JSON.stringify(event)).not.toContain("new-pass");
+  });
+
+  test("the sync engine rewriting the password format fires no account event", async () => {
+    await pgSql.begin(async (tx) => {
+      await tx`SET LOCAL postimap.writer = 'sync'`;
+      await tx`UPDATE accounts SET imap_password = ${Buffer.from("rewritten")} WHERE id = ${accountId}`;
+    });
+    // A control write that does notify, so the absence above is not just slow delivery.
+    await pgSql`UPDATE accounts SET name = 'control' WHERE id = ${accountId}`;
+    await waitFor(() => eventsOfType("account").length > 0);
+    expect(eventsOfType("account").map((e) => e.changed)).toEqual([["name"]]);
+  });
+
   test("state transition made as the sync engine reports origin=sync", async () => {
     // Fixture accounts are inserted with state='active' already, so transition to a
     // genuinely different value or IS DISTINCT FROM sees no change and nothing fires.
