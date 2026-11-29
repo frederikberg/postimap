@@ -104,6 +104,14 @@ describe("postimap_app grants: allowed writes", () => {
     });
   });
 
+  test("can UPDATE accounts.imap_user", async () => {
+    await asAppRole(async (tx) => {
+      await expect(
+        tx`UPDATE accounts SET imap_user = 'renamed@test.local' WHERE id = ${accountId}`,
+      ).resolves.toBeDefined();
+    });
+  });
+
   test("can UPDATE the granted message columns", async () => {
     await asAppRole(async (tx) => {
       await expect(
@@ -296,6 +304,17 @@ describe("postimap_app grants: forbidden writes", () => {
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole((tx) => tx`UPDATE outbox SET internal_date = now() WHERE id = ${outboxId}`),
+    ).rejects.toThrow(/permission denied/i);
+  });
+
+  test("cannot UPDATE accounts.imap_host or imap_port -- a different server is a different mailbox", async () => {
+    await expect(
+      asAppRole(
+        (tx) => tx`UPDATE accounts SET imap_host = 'other.test.local' WHERE id = ${accountId}`,
+      ),
+    ).rejects.toThrow(/permission denied/i);
+    await expect(
+      asAppRole((tx) => tx`UPDATE accounts SET imap_port = 993 WHERE id = ${accountId}`),
     ).rejects.toThrow(/permission denied/i);
   });
 
