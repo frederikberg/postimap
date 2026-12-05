@@ -44,7 +44,7 @@
     "nodemailer": "^10.6.1",
     "pg-listen": "^1.7.0",
     "pino": "^10.4.0",
-    "postgres": "^3.4.10",
+    "postgres": "^4.0.0",
     "tsdav": "^2.5.2",
     "undici": "^8.13.1",
     "yaml": "^2.8.3",
