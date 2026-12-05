@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.2] - 2026-12-05
+
+### Changed
+- Updated postgres to 4.1.1. A transaction's statement on a connection that closed under it now rejects instead of never settling, and the connection leaves the pool on its own.
+
 ## [1.12.1] - 2026-12-05
 
 ### Changed

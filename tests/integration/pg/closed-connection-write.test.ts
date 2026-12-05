@@ -1,10 +1,6 @@
 import { sql } from "kysely";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { createDatabase, type DatabaseBounds } from "../../../src/db/connection.js";
-import {
-  handleUncaughtException,
-  isPostgresClosedConnectionWrite,
-} from "../../../src/util/process-guard.js";
 import { type PgRelay, startPgRelay } from "../../setup/tcp-relay.js";
 
 const BOUNDS: DatabaseBounds = {
@@ -28,35 +24,32 @@ afterEach(async () => {
 });
 
 describe("a transaction's connection closing between two of its statements", () => {
-  test("postgres.js throws outside any promise, and the process guard survives it", async () => {
+  test("the next statement rejects, nothing is thrown outside a promise, and the pool recovers", async () => {
     relay = await startPgRelay();
     const db = createDatabase(relay.url, undefined, BOUNDS);
-    // Uncaught exceptions come here instead of ending the test run, so the real error can be
-    // handed to the guard exactly as production would hand it over.
-    const uncaught = new Promise<unknown>((resolve) =>
-      process.setUncaughtExceptionCaptureCallback(resolve),
-    );
+    const uncaught: unknown[] = [];
+    process.setUncaughtExceptionCaptureCallback((err) => uncaught.push(err));
 
-    // The second statement never settles once its connection is gone -- what the batch
-    // watchdogs exist to absorb -- so nothing here waits on it.
     const cut = relay.cut;
-    void db
-      .transaction()
-      .execute(async (trx) => {
-        await sql`SELECT 1`.execute(trx);
-        cut();
-        await resolveAfter(300, undefined);
-        await sql`SELECT 1`.execute(trx);
-      })
-      .catch(() => {});
+    const transaction = db.transaction().execute(async (trx) => {
+      await sql`SELECT 1`.execute(trx);
+      cut();
+      await resolveAfter(300, undefined);
+      await sql`SELECT 1`.execute(trx);
+    });
 
-    const err = await Promise.race([uncaught, resolveAfter(10_000, "nothing was thrown")]);
-    expect(err).toBeInstanceOf(TypeError);
-    expect(isPostgresClosedConnectionWrite(err)).toBe(true);
+    const outcome = await Promise.race([
+      transaction.then(
+        () => "committed",
+        () => "rejected",
+      ),
+      resolveAfter(10_000, "hung"),
+    ]);
+    expect(outcome).toBe("rejected");
+    expect(uncaught).toEqual([]);
 
-    const exit = vi.fn();
-    handleUncaughtException(err, exit);
-    expect(exit).not.toHaveBeenCalled();
+    const { rows } = await sql<{ one: number }>`SELECT 1 AS one`.execute(db);
+    expect(rows).toEqual([{ one: 1 }]);
 
     await Promise.race([db.destroy(), resolveAfter(5_000, undefined)]);
   }, 30_000);

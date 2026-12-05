@@ -70,11 +70,6 @@ export function createDatabase(
  * made safe to lean on. It gives up after `acquireTimeoutMs` instead of queueing for a
  * connection forever, and a connection arriving after its caller gave up goes straight back
  * to the pool.
- *
- * A reservation whose connection was lost under it is never released. postgres.js has
- * already taken that connection out of service by then, and releasing it puts it back as
- * open: the next query written to it throws from a timer, outside any promise, and ends the
- * process.
  */
 export function guardReservations(pg: postgres.Sql, acquireTimeoutMs: number): postgres.Sql {
   const reserve = (): Promise<postgres.ReservedSql> =>
@@ -91,7 +86,7 @@ export function guardReservations(pg: postgres.Sql, acquireTimeoutMs: number): p
             return;
           }
           clearTimeout(timer);
-          resolve(guardRelease(reserved));
+          resolve(reserved);
         },
         (err) => {
           clearTimeout(timer);
@@ -106,61 +101,20 @@ export function guardReservations(pg: postgres.Sql, acquireTimeoutMs: number): p
   });
 }
 
-/** Whether a query failed because its connection is gone, not because the server refused it. */
-function isConnectionLoss(err: unknown): boolean {
-  if (err instanceof postgres.PostgresError) return false;
-  const { code, syscall } = (err ?? {}) as { code?: unknown; syscall?: unknown };
-  return (typeof code === "string" && /^CONNECT(ION)?_/.test(code)) || typeof syscall === "string";
-}
-
-/** The reservation, released back to the pool only while its connection is alive. */
-function guardRelease(reserved: postgres.ReservedSql): postgres.ReservedSql {
-  let lost = false;
-  return new Proxy(reserved, {
-    get(target, prop, receiver) {
-      if (prop === "unsafe") {
-        return (...args: Parameters<postgres.ReservedSql["unsafe"]>) => {
-          const pending = target.unsafe(...args);
-          // Observed where the caller awaits it rather than awaited here, which would run a
-          // query meant to be read through a cursor as an ordinary one.
-          const then = pending.then.bind(pending);
-          // biome-ignore lint/suspicious/noThenProperty: wraps the query's own then to observe how it ends
-          pending.then = ((onFulfilled, onRejected) =>
-            then(onFulfilled, (err: unknown) => {
-              if (isConnectionLoss(err)) lost = true;
-              if (onRejected) return onRejected(err);
-              throw err;
-            })) as typeof pending.then;
-          return pending;
-        };
-      }
-      if (prop === "release") {
-        return () => {
-          if (!lost) target.release();
-        };
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-}
-
 /** postgres.js builds each connection's socket through this, for the host it was given. */
 function silenceBoundedSocket(silenceMs: number) {
-  return (options: { host: string[]; port: number[] }): net.Socket => {
+  return (_options: unknown, host: string, port: number): postgres.SocketLike => {
     const socket = new SilenceBoundedSocket(silenceMs);
-    socket.connect(options.port[0], options.host[0]);
-    // postgres.js names the server for TLS from these, as it does for a socket of its own.
-    Object.assign(socket, { host: options.host[0], port: options.port[0] });
-    return socket;
+    socket.connect(port, host);
+    // A net.Socket is what postgres.js opens itself; only the overloads of its `end` keep it
+    // from matching the narrower SocketLike type.
+    return socket as unknown as postgres.SocketLike;
   };
 }
 
 /**
  * A socket closed once it has carried no traffic either way for `silenceMs`, which fails
  * the query waiting on it with a connection error and takes the connection out of the pool.
- *
- * postgres.js strips every listener off the plain socket when it upgrades it to TLS, so the
- * handler is put back after any such call rather than attached once.
  */
 class SilenceBoundedSocket extends net.Socket {
   private readonly onSilence: () => void;
@@ -175,13 +129,5 @@ class SilenceBoundedSocket extends net.Socket {
     };
     this.setTimeout(silenceMs);
     this.on("timeout", this.onSilence);
-  }
-
-  override removeAllListeners(event?: string | symbol): this {
-    super.removeAllListeners(event);
-    if ((event === undefined || event === "timeout") && this.onSilence) {
-      this.on("timeout", this.onSilence);
-    }
-    return this;
   }
 }
