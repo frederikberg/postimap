@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-05
+
+### Changed
+- Updated imapflow (2.12.2), mailparser (3.15.0), nodemailer (10.6.1), undici (8.13.1), tsdav (2.5.2), postgres (3.4.10), kysely (0.29.9) and kysely-postgres-js (5.1.0).
+
 ## [1.12.0] - 2026-11-29
 
 ### Added
