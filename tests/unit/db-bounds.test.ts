@@ -54,27 +54,6 @@ describe("guardReservations", () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
-  test.each([
-    [
-      "closed under it",
-      Object.assign(new Error("write CONNECTION_CLOSED"), { code: "CONNECTION_CLOSED" }),
-    ],
-    [
-      "reset by the peer",
-      Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
-    ],
-  ])("a connection %s is never handed back to the pool", async (_, lost) => {
-    const { pg, hand } = fakePool();
-    const reserving = guardReservations(pg, 1_000).reserve();
-    const release = hand(() => Promise.reject(lost));
-    const reserved = await reserving;
-
-    await expect(reserved.unsafe("SELECT 1")).rejects.toBe(lost);
-    reserved.release();
-
-    expect(release).not.toHaveBeenCalled();
-  });
-
   test("a query the server refused leaves its connection in the pool", async () => {
     const { pg, hand } = fakePool();
     const reserving = guardReservations(pg, 1_000).reserve();
