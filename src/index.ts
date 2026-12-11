@@ -6,6 +6,7 @@ import { DavOrchestrator } from "./dav/orchestrator.js";
 import { createDatabase } from "./db/connection.js";
 import { migrateUp } from "./db/migrate.js";
 import { createHealthServer } from "./health.js";
+import { SignInProbeProcessor } from "./probe/processor.js";
 import { Orchestrator } from "./sync/orchestrator.js";
 import { startupRecovery } from "./sync/startup.js";
 import { createLogger, setLogLevel } from "./util/logger.js";
@@ -78,6 +79,7 @@ async function main(): Promise<void> {
       OUTBOUND_BATCH_SIZE: config.sync.outbound_batch_size,
       MAX_RETRY_ATTEMPTS: config.sync.max_retry_attempts,
       IMAP_TLS_REJECT_UNAUTHORIZED: config.imap.tls_reject_unauthorized,
+      SMTP_TLS_REJECT_UNAUTHORIZED: config.smtp.tls_reject_unauthorized,
       ENCRYPTION_KEY: config.encryption_key,
       IDLE_FOLDERS: config.sync.idle_folders,
       MAX_MESSAGE_BYTES: config.storage.max_message_bytes,
@@ -114,12 +116,25 @@ async function main(): Promise<void> {
     databaseUrl,
   );
 
+  const probeProcessor = new SignInProbeProcessor(db, databaseUrl, {
+    TIMEOUT_SECONDS: config.probe.timeout_seconds,
+    CONCURRENCY: config.probe.concurrency,
+    PER_MINUTE: config.probe.per_minute,
+    RETENTION_SECONDS: config.probe.retention_seconds,
+    POLL_SECONDS: config.sync.outbound_poll_seconds,
+    IMAP_TLS_REJECT_UNAUTHORIZED: config.imap.tls_reject_unauthorized,
+    SMTP_TLS_REJECT_UNAUTHORIZED: config.smtp.tls_reject_unauthorized,
+    DAV_TLS_REJECT_UNAUTHORIZED: config.dav.tls_reject_unauthorized,
+    ENCRYPTION_KEY: config.encryption_key,
+  });
+
   // Start health server
   const healthServer = createHealthServer(orchestrator, db, config.health.port, davOrchestrator);
 
   // Start sync
   await orchestrator.start();
   await davOrchestrator.start();
+  await probeProcessor.start();
 
   log.info("PostIMAP started");
 
@@ -128,7 +143,9 @@ async function main(): Promise<void> {
     log.info({ signal }, "Shutting down");
 
     const stopped = await Promise.race([
-      Promise.all([orchestrator.stop(), davOrchestrator.stop()]).then(() => true),
+      Promise.all([orchestrator.stop(), davOrchestrator.stop(), probeProcessor.stop()]).then(
+        () => true,
+      ),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MS)),
     ]);
     if (!stopped) {

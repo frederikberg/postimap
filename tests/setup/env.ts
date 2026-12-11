@@ -16,6 +16,11 @@ export const env = {
   LMTP_HOST: process.env.POSTIMAP_TEST_LMTP_HOST ?? "127.0.0.1",
   LMTP_PORT: Number.parseInt(process.env.POSTIMAP_TEST_LMTP_PORT ?? "31024", 10),
 
+  // Mail server SMTP submission (STARTTLS, self-signed) -- authenticates against the same
+  // MAIL_PASSWORD, so it refuses a wrong password for real. It relays nothing: no relay
+  // host is configured, so it is only ever signed in to, never sent through.
+  SUBMISSION_PORT: Number.parseInt(process.env.POSTIMAP_TEST_SUBMISSION_PORT ?? "31587", 10),
+
   // Mailpit -- the SMTP sink outbox tests point account.smtp_host/port at, so a real
   // send can be proven by asking Mailpit's HTTP API what it received, rather than
   // mocking the transport. Accepts any SMTP AUTH credentials by default.

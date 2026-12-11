@@ -40,6 +40,11 @@ imap:
   # Reject unauthorized TLS certificates (disable for self-signed certs in dev)
   tls_reject_unauthorized: true
 
+smtp:
+  # Reject unauthorized TLS certificates when sending and probing (disable for self-signed
+  # certs in dev)
+  tls_reject_unauthorized: true
+
 sync:
   # Periodic full sync interval
   interval_seconds: 60
@@ -118,6 +123,20 @@ dav:
   request_timeout_seconds: 30
   # calendar-multiget/addressbook-multiget chunk size during a collection's initial backfill
   multiget_chunk: 50
+
+probe:
+  # Sign-in probes (sign_in_probes): PostIMAP connects to hosts a consumer names, so every
+  # probe is bounded in time, in parallelism and in rate.
+  # Each half (IMAP, SMTP, DAV) must have connected, signed in and, for IMAP, opened INBOX
+  # within this long, or it reports a timeout. The halves of one probe run at once
+  timeout_seconds: 20
+  # Probes running at the same time; further ones wait, still pending
+  concurrency: 4
+  # Probes started in any sliding minute; further ones wait, still pending
+  per_minute: 30
+  # Every probe row is deleted this long after it was inserted, whatever its state, and a
+  # row still pending by then is never run. The sweep runs every sync.outbound_poll_seconds
+  retention_seconds: 600
 
 logging:
   # pino log level: trace, debug, info, warn, error, fatal

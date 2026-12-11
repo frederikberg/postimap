@@ -520,7 +520,7 @@ function asString(val: unknown): string | null {
   return typeof val === "string" ? val : null;
 }
 
-function extractHref(props: unknown, key: string): string | null {
+export function extractHref(props: unknown, key: string): string | null {
   if (typeof props !== "object" || props === null) return null;
   const val = (props as Record<string, unknown>)[key];
   if (typeof val === "object" && val !== null && "href" in val) {

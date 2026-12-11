@@ -33,12 +33,55 @@ const DEFAULT_RETRY: RetryOptions = {
 };
 
 /**
- * Thin wrapper around ImapFlow providing auto-reconnection and event forwarding.
- *
- * SSL/STARTTLS auto-detection:
+ * ImapFlow options for one account's connection, with SSL auto-detected from the port:
  *  - Port 993 -> implicit TLS (secure: true)
  *  - Port 143 -> STARTTLS (secure: false, requireTLS: true)
  *  - Other   -> plain (secure: false) for testing
+ *
+ * Shared by the sync connection and the sign-in probe, so a probe connects exactly the way
+ * the account it stands for would.
+ */
+export function imapFlowOptions(opts: ImapClientOptions): ImapFlowOptions {
+  const { host, port, user, password, secure, tls } = opts;
+
+  let resolvedSecure: boolean;
+  let requireTLS = false;
+
+  if (secure !== undefined) {
+    resolvedSecure = secure;
+  } else if (port === 993) {
+    resolvedSecure = true;
+  } else if (port === 143) {
+    resolvedSecure = false;
+    requireTLS = true;
+  } else {
+    resolvedSecure = false;
+  }
+
+  const flowOpts: ImapFlowOptions = {
+    host,
+    port,
+    secure: resolvedSecure,
+    auth: { user, pass: password },
+    logger: opts.imapLogger ?? false,
+    tls: tls ?? { rejectUnauthorized: true },
+    disableAutoIdle: true,
+    // Harmless to request on a server without QRESYNC -- ENABLE (RFC 5161) silently
+    // drops extensions the server doesn't advertise, so this only takes effect when
+    // capabilities.ts already picked the qresync tier for this connection.
+    qresync: true,
+  };
+
+  if (requireTLS) {
+    flowOpts.doSTARTTLS = true;
+  }
+
+  return flowOpts;
+}
+
+/**
+ * Thin wrapper around ImapFlow providing auto-reconnection and event forwarding, connecting
+ * with {@link imapFlowOptions}.
  */
 export class ImapClient extends EventEmitter<ImapClientEvents> {
   private flow: ImapFlow | null = null;
@@ -54,49 +97,10 @@ export class ImapClient extends EventEmitter<ImapClientEvents> {
     this.retryOpts = { ...DEFAULT_RETRY, ...opts.retry };
   }
 
-  /** Build ImapFlow options from our config with SSL auto-detection */
-  private buildFlowOptions(): ImapFlowOptions {
-    const { host, port, user, password, secure, tls } = this.opts;
-
-    let resolvedSecure: boolean;
-    let requireTLS = false;
-
-    if (secure !== undefined) {
-      resolvedSecure = secure;
-    } else if (port === 993) {
-      resolvedSecure = true;
-    } else if (port === 143) {
-      resolvedSecure = false;
-      requireTLS = true;
-    } else {
-      resolvedSecure = false;
-    }
-
-    const flowOpts: ImapFlowOptions = {
-      host,
-      port,
-      secure: resolvedSecure,
-      auth: { user, pass: password },
-      logger: this.opts.imapLogger ?? false,
-      tls: tls ?? { rejectUnauthorized: true },
-      disableAutoIdle: true,
-      // Harmless to request on a server without QRESYNC -- ENABLE (RFC 5161) silently
-      // drops extensions the server doesn't advertise, so this only takes effect when
-      // capabilities.ts already picked the qresync tier for this connection.
-      qresync: true,
-    };
-
-    if (requireTLS) {
-      flowOpts.doSTARTTLS = true;
-    }
-
-    return flowOpts;
-  }
-
   /** Connect to the IMAP server */
   async connect(): Promise<void> {
     this.shuttingDown = false;
-    const flow = new ImapFlow(this.buildFlowOptions());
+    const flow = new ImapFlow(imapFlowOptions(this.opts));
     this.flow = flow;
     let established = false;
 

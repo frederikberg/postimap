@@ -48,7 +48,7 @@ export default async function setup() {
   // first login — there is no admin API to provision accounts, see mailserver-admin.ts.
   // CONDSTORE and QRESYNC are on by default (verified in imap/capabilities.test.ts).
   let mailContainer = new GenericContainer("dovecot/dovecot:2.4.5")
-    .withExposedPorts(31143, 31024)
+    .withExposedPorts(31143, 31024, 31587)
     .withEnvironment({ USER_PASSWORD: env.MAIL_PASSWORD })
     .withNetwork(network)
     .withNetworkAliases("mailserver")
@@ -102,6 +102,7 @@ export default async function setup() {
     imapPort: startedMail.getMappedPort(31143),
     lmtpHost: startedMail.getHost(),
     lmtpPort: startedMail.getMappedPort(31024),
+    submissionPort: startedMail.getMappedPort(31587),
     mailpitHost: startedMailpit.getHost(),
     mailpitSmtpPort: startedMailpit.getMappedPort(1025),
     mailpitHttpPort: startedMailpit.getMappedPort(8025),
@@ -115,6 +116,7 @@ export default async function setup() {
   process.env.POSTIMAP_TEST_IMAP_PORT = String(config.imapPort);
   process.env.POSTIMAP_TEST_LMTP_HOST = config.lmtpHost;
   process.env.POSTIMAP_TEST_LMTP_PORT = String(config.lmtpPort);
+  process.env.POSTIMAP_TEST_SUBMISSION_PORT = String(config.submissionPort);
   process.env.POSTIMAP_TEST_MAILPIT_HOST = config.mailpitHost;
   process.env.POSTIMAP_TEST_MAILPIT_SMTP_PORT = String(config.mailpitSmtpPort);
   process.env.POSTIMAP_TEST_MAILPIT_HTTP_PORT = String(config.mailpitHttpPort);
