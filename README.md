@@ -84,7 +84,7 @@ LISTEN postimap_events;
 That is the whole integration. [docs/consumer-contract.md](docs/consumer-contract.md) is the
 authoritative reference: every table, exactly which columns a consumer may write, the
 notification payloads, the credential format, and worked SQL for moving, deleting, drafts,
-folders, calendars and contacts.
+folders, calendars and contacts, and for testing a sign-in before adding an account.
 
 ## Run it
 

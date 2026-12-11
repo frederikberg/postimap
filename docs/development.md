@@ -42,6 +42,6 @@ release tags (see `.github/workflows/`) since they're slow and don't gate merges
 - **pino** — structured JSON logging
 - **tsdav** — WebDAV/CalDAV/CardDAV requests and multistatus parsing, and **ical.js** to parse
   iCalendar and vCard
-- **Dovecot** — test IMAP server · **Mailpit** — test SMTP server · **Radicale** — test
-  CalDAV/CardDAV server
+- **Dovecot** — test IMAP server, and an SMTP submission server that refuses a wrong password ·
+  **Mailpit** — test SMTP server · **Radicale** — test CalDAV/CardDAV server
 - **Toxiproxy** — network fault injection for chaos tests

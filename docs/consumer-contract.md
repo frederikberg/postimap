@@ -583,6 +583,124 @@ This is the only command defined in this contract version. The channel and envel
 (`v`, `action`) are stable; more actions may be added in later versions without breaking
 existing consumers, the same way `postimap_events` is extensible by `type`.
 
+## Testing a sign-in
+
+Before adding an account, a consumer can find out whether a set of credentials works.
+It inserts a row into `sign_in_probes`; PostIMAP connects, signs in, reports a result for
+each half, and creates nothing. Every half connects exactly the way an account with the
+same values does -- the same choice of TLS by port, the same certificate checking -- so a
+probe that signs in predicts an account that signs in.
+
+```sql
+INSERT INTO sign_in_probes (
+  imap_host, imap_port, imap_user, imap_password,
+  smtp_host, smtp_port, smtp_user, smtp_password
+) VALUES (
+  'imap.example.com', 993, 'me@example.com', '\x00' || convert_to('hunter2', 'UTF8'),
+  'smtp.example.com', 465, 'me@example.com', '\x00' || convert_to('hunter2', 'UTF8')
+)
+RETURNING id;
+```
+
+### `sign_in_probes`
+
+| column | writable | notes |
+|---|---|---|
+| `id` | insert | UUID, generated if omitted |
+| `imap_host`, `imap_port`, `imap_user`, `imap_password` | insert | incoming mail, as on [`accounts`](#accounts) |
+| `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` | insert | outgoing mail, as on `accounts` |
+| `dav_url`, `dav_username`, `dav_password` | insert | calendars and contacts, as on [`dav_accounts`](#dav_accounts) |
+| `status` | read-only | `pending` -> `running` -> `done` |
+| `imap_result`, `smtp_result`, `dav_result` | read-only | one of the results below once `status = 'done'`; NULL for a half the row did not ask about |
+| `imap_error`, `smtp_error`, `dav_error` | read-only | what the server said, or what went wrong on the way to it; NULL on `signed_in` |
+| `created_at`, `started_at`, `finished_at` | read-only | |
+
+Each half is optional, and a half is all or nothing: one whose host (or URL) is set needs
+its port, user and password as well, which the table's `CHECK` constraints refuse at insert
+time. A row asking about no half at all is refused the same way. The halves of one probe
+run at the same time.
+
+**Passwords** use the [Credentials](#credentials) format, and a consumer writes `0x00` as
+it does for an account. They are insert-only: there is no `SELECT` grant on the three
+password columns, so not even the consumer that wrote one can read it back. PostIMAP clears
+all three in the same statement that claims the row, before it connects anywhere; a
+password is never logged, never copied anywhere else, and never part of a result or a
+notification. Should a server ever repeat it in a reply, the stored text has it replaced by
+`***`.
+
+**How a half connects.** There is no separate security setting, on a probe or on an
+account; the port decides it:
+
+- IMAP: port 993 is TLS from the first byte, port 143 requires STARTTLS, any other port
+  starts in plain text and upgrades with STARTTLS when the server offers it. Signing in is
+  followed by opening `INBOX` read-only, which is the first thing an account's sync does.
+- SMTP: port 465 is TLS from the first byte, any other port upgrades with STARTTLS when the
+  server offers it. `AUTH` with the given user and password, then `QUIT`: nothing is sent.
+- DAV: a `PROPFIND` for `current-user-principal` at the URL with HTTP Basic auth, the first
+  request a DAV account makes.
+
+Certificates are checked as the service's configuration says for each protocol
+(`imap.tls_reject_unauthorized`, `smtp.tls_reject_unauthorized`,
+`dav.tls_reject_unauthorized`), the same setting its accounts are held to.
+
+### Results
+
+| result | meaning |
+|---|---|
+| `signed_in` | the server accepted the credentials. For IMAP, `INBOX` opened as well; for DAV, the server named the user's principal |
+| `auth_failed` | the server refused the credentials. The error column holds its reply as given -- `Authentication failed.` from an IMAP server, `535 5.7.8 Authentication failed.` from an SMTP one, `401 Unauthorized` for DAV. A provider that wants an app password, or has IMAP switched off for the mailbox, says so here if it says so anywhere, so show this text to the person rather than a paraphrase |
+| `unreachable` | nothing answered at that address: the name does not resolve, the connection was refused, or there is no route to the host. Wrong host or port, or the server is down. The error column holds the network error |
+| `tls_failed` | the TLS handshake or the certificate check failed. The error column names which (`self-signed certificate`, a hostname mismatch, an expired certificate) |
+| `timeout` | a connection was made, but no answer came within the service's `probe.timeout_seconds`. Most often a server that expects TLS from the first byte on a port other than 993 or 465, which PostIMAP reaches in plain text, or a port that belongs to a different protocol |
+| `mailbox_unavailable` | IMAP only: signed in, but `INBOX` could not be opened. The error column holds the server's reply |
+| `not_found` | DAV only: the URL answered, but not as a calendar or contacts server for this user -- an HTTP error such as `404 Not Found`, or no principal in the reply. The URL is the thing to check |
+| `failed` | anything else, with the error column saying what -- including an SMTP server answering `AUTH` with a temporary `4xx` error, which is no verdict on the credentials. A probe cut short by a restart of PostIMAP ends here too, with an error saying so: its passwords were already gone, so it cannot be resumed, and a new probe is the answer |
+
+### Reading the result
+
+```sql
+LISTEN postimap_probes;
+```
+
+Every insert and every probe that finishes fires a notification on its own channel,
+`postimap_probes` -- not on `postimap_events`, since a probe belongs to no account:
+
+```json
+{ "v": 1, "id": "5b0e...", "status": "done" }
+```
+
+On `"status": "done"` for your `id`, read the row. The payload names the row and nothing
+else. Polling the row's `status` works just as well; a probe ends within
+`probe.timeout_seconds` of being claimed, and against a reachable server usually within a
+second or two -- longer when a server deliberately delays its answer to a wrong password.
+
+Delete the row once it has been read:
+
+```sql
+DELETE FROM sign_in_probes WHERE id = $1;
+```
+
+Rows that are not deleted are removed anyway, `probe.retention_seconds` after they were
+inserted, whatever their state.
+
+### Bounds
+
+A probe makes PostIMAP open connections to hosts a consumer names, so each one is bounded:
+every half has the deadline above, at most `probe.concurrency` probes run at once, and at
+most `probe.per_minute` start in any minute. A row beyond either limit waits as `pending`,
+and a row still pending when retention removes it was never run -- so a row that
+disappears without reaching `done` means "not tested", not "failed", and asking again
+later is the answer.
+
+None of this lets a consumer reach a host it could not reach already, since inserting an
+account names hosts too. What a probe adds is cheapness: an account retries with backoff,
+while a probe is one insert, which is what the rate bound is for. A probe is for a person
+setting up an account. Checking an existing account's health is `accounts.state` and
+`sync_state`, which cost the server nothing extra.
+
+Available from service version `1.13.0`; the contract version is unchanged, since a new
+table and a new channel change nothing an existing consumer does.
+
 ## Search
 
 `messages.search_vector` is a generated column over subject, sender, recipient and body
