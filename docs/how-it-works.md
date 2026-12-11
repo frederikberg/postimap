@@ -89,6 +89,16 @@ One versioned `postimap_events` channel covers messages, folders, accounts, the 
 tables. The payload shapes and worked examples are in
 [consumer-contract.md](consumer-contract.md#postimap_events).
 
+## Sign-in probes
+
+`src/probe/processor.ts` claims pending `sign_in_probes` rows (woken by the insert's NOTIFY on
+`postimap_probes`, with the outbound poll interval as the fallback), runs each requested half in
+`src/probe/sign-in.ts` with the same connection options an account uses (`imapFlowOptions` in
+`src/imap/pool.ts`, `smtpTransportOptions` in `src/smtp.ts`, `DavClient`), and writes the result.
+Concurrency, a per-minute start rate and a per-half deadline bound it (`probe.*` in
+[`config/config.yaml`](../config/config.yaml)); the consumer-facing behaviour is in
+[consumer-contract.md](consumer-contract.md#testing-a-sign-in).
+
 ## Retention
 
 A periodic job hard-deletes expunged messages, long-tombstoned folders, and old `sync_queue` and
@@ -119,3 +129,6 @@ write is in [consumer-contract.md](consumer-contract.md).
   discovered homes, calendars and address books with their sync tier and token, and one row per
   resource holding the verbatim body plus parsed columns; `dav_notifications` records a DAV write
   that never landed, `dav_sync_queue` is the internal outbound queue
+- **`sign_in_probes`** — a consumer's request to test IMAP, SMTP or DAV credentials without
+  creating an account, and the result per half; passwords are cleared when PostIMAP claims the
+  row, and every row is deleted `probe.retention_seconds` after it was inserted
