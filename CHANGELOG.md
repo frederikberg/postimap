@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- `compose.yaml`: the Postgres healthcheck runs every 30s instead of every 5s once the container is up, so a long-running stack spends far less CPU on `pg_isready`; during the 30s start period it still probes every 2s (`start_interval`), so PostIMAP starts as soon as Postgres accepts connections.
+
 ## [1.12.2] - 2026-12-05
 
 ### Changed
