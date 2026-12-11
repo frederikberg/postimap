@@ -332,6 +332,32 @@ export interface DavNotificationTable {
   created_at: Generated<Date>;
 }
 
+/** A consumer's request to test credentials, and its result -- see docs/consumer-contract.md. */
+export interface SignInProbeTable {
+  id: Generated<string>;
+  status: Generated<string>;
+  imap_host: string | null;
+  imap_port: number | null;
+  imap_user: string | null;
+  imap_password: Buffer | null;
+  imap_result: string | null;
+  imap_error: string | null;
+  smtp_host: string | null;
+  smtp_port: number | null;
+  smtp_user: string | null;
+  smtp_password: Buffer | null;
+  smtp_result: string | null;
+  smtp_error: string | null;
+  dav_url: string | null;
+  dav_username: string | null;
+  dav_password: Buffer | null;
+  dav_result: string | null;
+  dav_error: string | null;
+  created_at: Generated<Date>;
+  started_at: Date | null;
+  finished_at: Date | null;
+}
+
 export interface Database {
   accounts: AccountTable;
   folders: FolderTable;
@@ -349,4 +375,5 @@ export interface Database {
   dav_objects: DavObjectTable;
   dav_sync_queue: DavSyncQueueTable;
   dav_notifications: DavNotificationTable;
+  sign_in_probes: SignInProbeTable;
 }

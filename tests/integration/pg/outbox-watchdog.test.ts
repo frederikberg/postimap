@@ -85,6 +85,7 @@ function makeProcessor(getImapClient: (accountId: string) => ImapClient): Outbox
     POLL_MS,
     STALL_MS,
     0,
+    true,
   );
   processors.push(processor);
   return processor;

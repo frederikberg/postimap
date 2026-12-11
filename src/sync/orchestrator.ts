@@ -43,6 +43,7 @@ export class Orchestrator {
       OUTBOUND_BATCH_SIZE: number;
       MAX_RETRY_ATTEMPTS: number;
       IMAP_TLS_REJECT_UNAUTHORIZED: boolean;
+      SMTP_TLS_REJECT_UNAUTHORIZED: boolean;
       ENCRYPTION_KEY?: string;
       IDLE_FOLDERS: string[];
       MAX_MESSAGE_BYTES?: number;
@@ -77,6 +78,7 @@ export class Orchestrator {
       this.config.OUTBOUND_POLL_SECONDS * 1_000,
       this.config.BATCH_STALL_SECONDS * 1_000,
       this.config.SENT_COPY_WAIT_SECONDS * 1_000,
+      this.config.SMTP_TLS_REJECT_UNAUTHORIZED,
       this.config.ENCRYPTION_KEY,
     );
     await this.outboxProcessor.start();

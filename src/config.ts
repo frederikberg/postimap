@@ -36,6 +36,9 @@ const PostImapConfigSchema = z.object({
   imap: z.object({
     tls_reject_unauthorized: z.boolean(),
   }),
+  smtp: z.object({
+    tls_reject_unauthorized: z.boolean(),
+  }),
   sync: z.object({
     interval_seconds: z.number().int().positive(),
     idle_restart_seconds: z.number().int().positive(),
@@ -65,6 +68,12 @@ const PostImapConfigSchema = z.object({
     tls_reject_unauthorized: z.boolean(),
     request_timeout_seconds: z.number().int().positive(),
     multiget_chunk: z.number().int().positive(),
+  }),
+  probe: z.object({
+    timeout_seconds: z.number().int().positive(),
+    concurrency: z.number().int().positive(),
+    per_minute: z.number().int().positive(),
+    retention_seconds: z.number().int().positive(),
   }),
   logging: z.object({
     level: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]),

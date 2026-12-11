@@ -7,6 +7,7 @@ export interface ContainerConfig {
   imapPort: number;
   lmtpHost: string;
   lmtpPort: number;
+  submissionPort: number;
   mailpitHost: string;
   mailpitSmtpPort: number;
   mailpitHttpPort: number;

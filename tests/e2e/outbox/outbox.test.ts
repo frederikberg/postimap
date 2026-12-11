@@ -55,6 +55,7 @@ function makeProcessor(): OutboxProcessor {
     60_000,
     60_000,
     SENT_COPY_WAIT_MS,
+    true,
     undefined,
   );
 }
@@ -484,6 +485,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
         60_000,
         60_000,
         SENT_COPY_WAIT_MS,
+        true,
         undefined,
       );
       await processor.drain(noSmtpCtx.accountId);
@@ -519,6 +521,7 @@ describe("E2E: outbox send whose Sent folder is missing", () => {
         60_000,
         60_000,
         SENT_COPY_WAIT_MS,
+        true,
         undefined,
       );
       await processor.drain(noSentCtx.accountId);
@@ -568,6 +571,7 @@ describe("E2E: outbox send whose Sent folder is missing", () => {
         60_000,
         60_000,
         SENT_COPY_WAIT_MS,
+        true,
         undefined,
       );
       await processor.drain(raceCtx.accountId);
@@ -769,6 +773,7 @@ describe("E2E: outbox append (restoring stored bytes to the server, no compose, 
         60_000,
         60_000,
         SENT_COPY_WAIT_MS,
+        true,
         undefined,
       );
       expect(await processor.drain(noSmtpCtx.accountId)).toBe(1);

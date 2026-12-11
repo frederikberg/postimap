@@ -188,6 +188,8 @@ config:
     # `existingSecret` below.
   # imap:
   #   tls_reject_unauthorized: true
+  # smtp:
+  #   tls_reject_unauthorized: true
   # sync:
   #   interval_seconds: 60
   #   idle_restart_seconds: 300
@@ -210,6 +212,11 @@ config:
   #   tls_reject_unauthorized: true
   #   request_timeout_seconds: 30
   #   multiget_chunk: 50
+  # probe:
+  #   timeout_seconds: 20
+  #   concurrency: 4
+  #   per_minute: 30
+  #   retention_seconds: 600
   # logging:
   #   level: info
   # health:

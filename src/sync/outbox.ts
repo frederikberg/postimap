@@ -9,6 +9,7 @@ import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ImapClient } from "../imap/pool.js";
+import { smtpTransportOptions } from "../smtp.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay } from "../util/retry.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
@@ -114,6 +115,7 @@ export class OutboxProcessor {
     private pollIntervalMs: number,
     private stallMs: number,
     private sentCopyWaitMs: number,
+    private smtpTlsRejectUnauthorized: boolean,
     private encryptionKey?: string,
   ) {
     this.watchdog = new BatchWatchdog({
@@ -473,20 +475,17 @@ export class OutboxProcessor {
       // without it set is a return already having happened.
       const { host, port } = smtp as { host: string; port: number };
       try {
-        const transporter = createTransport({
-          host,
-          port,
-          secure: port === 465,
-          auth: account.smtp_user
-            ? {
-                user: account.smtp_user,
-                pass: decryptPassword(
-                  account.smtp_password ?? Buffer.from([0x00]),
-                  this.encryptionKey,
-                ),
-              }
-            : undefined,
-        });
+        const transporter = createTransport(
+          smtpTransportOptions({
+            host,
+            port,
+            user: account.smtp_user,
+            password: account.smtp_user
+              ? decryptPassword(account.smtp_password ?? Buffer.from([0x00]), this.encryptionKey)
+              : "",
+            tlsRejectUnauthorized: this.smtpTlsRejectUnauthorized,
+          }),
+        );
         await transporter.sendMail({ envelope, raw });
         transporter.close();
       } catch (err) {
