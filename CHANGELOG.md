@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-11
+
 ### Added
 - Sign-in probes: a consumer inserts IMAP, SMTP and/or DAV credentials into the new `sign_in_probes` table and reads back a result per half (`signed_in`, `auth_failed` with the server's own reply, `unreachable`, `tls_failed`, `timeout`, `mailbox_unavailable`, `not_found`, `failed`) without an account being created. Outgoing mail is signed in to as well, which nothing tested before the first send. The passwords are insert-only, cleared when the probe is claimed, and every row is deleted after `probe.retention_seconds`. Each probe connects the way an account with the same values would, and probes are bounded by a per-half deadline, a concurrency limit and a per-minute rate (`probe.*`). A finished probe is announced on the new `postimap_probes` channel. The contract version is unchanged.
 - `smtp.tls_reject_unauthorized`, the SMTP counterpart of `imap.tls_reject_unauthorized`, used by sends and probes alike. It defaults to `true`, which is what sends always did.
