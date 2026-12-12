@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-12
+
+### Changed
+- Updated mailparser (3.15.4), nodemailer (10.6.6) and undici (8.14.0).
+
 ## [1.13.0] - 2026-12-11
 
 ### Added
