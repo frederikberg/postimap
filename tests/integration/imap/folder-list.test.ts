@@ -3,6 +3,7 @@ import type { Kysely } from "kysely";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { Database } from "../../../src/db/schema.js";
+import { withSyncWriter } from "../../../src/db/writer.js";
 import { detectCapabilities } from "../../../src/imap/capabilities.js";
 import { ImapClient } from "../../../src/imap/pool.js";
 import { discoverFolders, syncFoldersToPg } from "../../../src/protocol/folder-sync.js";
@@ -239,6 +240,46 @@ describe("syncFoldersToPg", () => {
       expect(after?.subscribed).toBe(false);
     } finally {
       await imapClient.client.mailboxDelete(name);
+    }
+  });
+
+  test("a parent that exists only as a name is never mirrored, and is once it can be selected", async () => {
+    // Creating `parent/child` makes the server list `parent` as \NonExistent: a name
+    // with children but no mailbox, which SELECT refuses.
+    const parent = `Parent-${randomUUID().slice(0, 8)}`;
+    const child = `${parent}/Child`;
+    const caps = detectCapabilities(imapClient.client);
+    await imapClient.client.mailboxCreate(child);
+
+    try {
+      // A row mirrored by an earlier version that listed every entry.
+      await withSyncWriter(db, (trx) =>
+        trx
+          .insertInto("folders")
+          .values({ account_id: accountId, imap_name: parent, separator: "/" })
+          .execute(),
+      );
+
+      const listed = await imapClient.client.list();
+      expect(listed.find((e) => e.path === parent)).toBeDefined();
+
+      const folders = await discoverFolders(imapClient.client);
+      expect(folders.map((f) => f.imapName)).toContain(child);
+      expect(folders.map((f) => f.imapName)).not.toContain(parent);
+
+      const result = await syncFoldersToPg(db, accountId, folders, caps);
+      expect(result.created).toContain(child);
+      expect(result.softDeleted).toContain(parent);
+
+      await imapClient.client.mailboxCreate(parent);
+      const selectable = await discoverFolders(imapClient.client);
+      expect(selectable.map((f) => f.imapName)).toContain(parent);
+
+      const back = await syncFoldersToPg(db, accountId, selectable, caps);
+      expect(back.undeleted).toContain(parent);
+    } finally {
+      await imapClient.client.mailboxDelete(child);
+      await imapClient.client.mailboxDelete(parent).catch(() => {});
     }
   });
 });

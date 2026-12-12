@@ -38,7 +38,25 @@ function normalizeSpecialUse(raw?: string): string | undefined {
 }
 
 /**
- * Discover all folders from the IMAP server.
+ * Whether the server says SELECT would refuse this entry: `\Noselect` (RFC 3501) marks a
+ * name that only holds children, and `\NonExistent` (RFC 5258) a name with no mailbox at
+ * all, such as the parent of `a/b` when only `a/b` was created or Gmail's `[Gmail]`.
+ * Attributes compare case-insensitively.
+ */
+function isUnselectable(entry: ListResponse): boolean {
+  for (const flag of entry.flags) {
+    const f = flag.toLowerCase();
+    if (f === "\\noselect" || f === "\\nonexistent") return true;
+  }
+  return false;
+}
+
+/**
+ * Discover all folders from the IMAP server that can hold messages.
+ *
+ * An entry that cannot be selected is left out: there is nothing to sync in it, and
+ * reconciliation then treats a row already mirrored for it like any folder absent from the
+ * server. If the name later becomes selectable it is listed again and reappears.
  *
  * `resolvedNames` names folders whose MAILBOXID is already stored, so nothing has to be
  * opened to learn it again. Passing the set turns a repeated discovery into a single
@@ -53,6 +71,7 @@ export async function discoverFolders(
   const folders: FolderInfo[] = [];
 
   for (const entry of listed) {
+    if (isUnselectable(entry)) continue;
     folders.push({
       imapName: entry.path,
       separator: entry.delimiter,

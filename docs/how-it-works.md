@@ -40,6 +40,12 @@ The folder list is reconciled from the server's `LIST` on every sync cycle, so a
 removed in another mail client shows up without restarting anything. A server advertising
 `OBJECTID` also gets rename detection via the stable `MAILBOXID`.
 
+Only mailboxes that can be selected are mirrored. A name the server lists as `\Noselect` or
+`\NonExistent` -- the parent of `a/b` when only `a/b` exists, Gmail's `[Gmail]` -- holds no
+messages and cannot be opened, so it gets no row, is never synced, and cannot raise a sync error.
+A row already mirrored for such a name is tombstoned like any folder absent from the server, and
+comes back if the name later becomes a real mailbox.
+
 A consumer creates a folder by inserting a `folders` row and deletes one by setting
 `deleted_at` — the same idiom `messages` uses for moves and deletes. Renaming is deliberately not
 offered: IMAP `RENAME` also renames every child folder, which no single-row `UPDATE` can express.

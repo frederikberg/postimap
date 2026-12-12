@@ -143,6 +143,11 @@ The IMAP folder list for an account, one row per mailbox.
 The list is reconciled from the server's `LIST` on every sync cycle, so a folder created or
 removed in another mail client appears or is tombstoned without restarting anything.
 
+**Only mailboxes that exist and can be selected get a row.** A parent that exists only as a
+name -- `Archive` when the server holds just `Archive/2026`, or Gmail's `[Gmail]` -- is listed by
+the server as `\Noselect` or `\NonExistent` and has no row. Build a folder tree from the
+`imap_name` and `separator` of the rows that exist, and supply missing parents yourself.
+
 **`subscribed` is not a preference you can set.** IMAP separates folders that *exist* from
 folders the user has chosen to see, and mail clients show the subscribed ones -- it is how
 an account with forty labels does not drown a sidebar. PostIMAP mirrors that state on every
