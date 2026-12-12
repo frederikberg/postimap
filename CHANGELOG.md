@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.4] - 2026-12-12
+
 ### Fixed
 - Moving a message into a folder that already holds it no longer leaves a duplicate row without a UID. A server that files mail under labels (Gmail) answers such a move with the UID the message already has in the destination, so writing that UID onto the moved row broke `UNIQUE (folder_id, imap_uid)`, the move failed and the row stayed in the destination with `imap_uid` NULL, which no sync reads. The moved row is now expunged and the existing row stays. Rows already left that way are settled on their folder's next sync: such a row takes its message's UID in the folder, or is expunged when another row already has it.
 
