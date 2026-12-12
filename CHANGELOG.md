@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- A folder the server lists as `\Noselect` or `\NonExistent` is no longer mirrored or synced. Such a name holds no messages and cannot be opened -- Gmail's `[Gmail]`, or the parent of `a/b` when only `a/b` exists -- so every sync cycle failed on it with `NONEXISTENT` and left the account at `error_count` 1 with "Some folders had sync errors". Rows already mirrored for these names are tombstoned by the next folder reconciliation, which clears the error, and a name that later becomes a real mailbox is mirrored again.
+
 ## [1.13.2] - 2026-12-12
 
 ### Security
