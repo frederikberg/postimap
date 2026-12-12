@@ -57,6 +57,11 @@ offered: IMAP `RENAME` also renames every child folder, which no single-row `UPD
 - **Loop prevention:** sync-engine writes run inside a transaction with
   `SET LOCAL postimap.writer = 'sync'`, and the triggers skip enqueueing when it is set. There is
   no per-row column for an app to touch by accident.
+- A move's new UID is written back by `settleMovedUids` (`src/protocol/moved-uid.ts`). When the
+  destination already has a row for that UID -- a label-based server answering a move into a label
+  the message carries -- the moved row is expunged instead, so the folder keeps one row. The same
+  function settles a row left in a folder without a UID and without queued work, at the start of
+  that folder's next sync (`InboundSync.resolveStrandedMoves`).
 - An operation whose retries are exhausted is reported on `postimap_events` as a `sync_error` —
   the only notice a consumer gets that its write never reached the server.
 

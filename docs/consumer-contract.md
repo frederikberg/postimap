@@ -890,6 +890,15 @@ values needed. `imap_uid IS NULL` doubles as "this move hasn't completed yet." P
 writes the real UID back once the MOVE succeeds, which is reported as a `message`/`update`
 event with `changed: ["imap_uid"]`, `origin: "sync"`.
 
+**Moving into a folder that already holds the message.** A server that files mail under labels
+(Gmail) answers such a move with the UID the message already has there, and the mirror already
+holds a row for that UID. The row you moved is then a duplicate: PostIMAP sets its `expunged_at`
+(a `message`/`update` event with `origin: "sync"`) and leaves the existing row as the one
+message in the destination. Queries that filter on `expunged_at IS NULL` need nothing more.
+A row left in a folder with `imap_uid IS NULL` and no queued operation is settled the same way
+on that folder's next sync: it takes the UID of its message in the folder, or is expunged when
+another row already has it.
+
 A move event carries both ends -- `folder_id` is the destination and `old_folder_id` the
 folder it left -- so a consumer can react to a message leaving a folder without keeping its
 own copy of where every message used to be.

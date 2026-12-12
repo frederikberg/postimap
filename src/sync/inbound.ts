@@ -1,5 +1,6 @@
 import type { ExpungeEvent, FlagsEvent, MailboxObject, MailboxOpenOptions } from "imapflow";
 import type { Kysely } from "kysely";
+import { sql } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ServerCapabilities, SyncTier } from "../imap/capabilities.js";
@@ -15,6 +16,7 @@ import {
   resetFolderMessages,
   updateFlags,
 } from "../protocol/message-sync.js";
+import { settleMovedUids } from "../protocol/moved-uid.js";
 import { SyncAbortedError, throwIfAborted } from "../util/abort.js";
 import { createLogger } from "../util/logger.js";
 import {
@@ -90,6 +92,8 @@ export class InboundSync {
 
     try {
       throwIfAborted(signal);
+
+      await this.resolveStrandedMoves(folderId, folderImapName);
 
       // 1. Get folder state from PG
       const pins = await this.getFolderPins(folderId);
@@ -285,6 +289,8 @@ export class InboundSync {
 
     try {
       throwIfAborted(signal);
+
+      await this.resolveStrandedMoves(folderId, folderImapName);
 
       const lock = await this.client.getMailboxLock(folderImapName);
 
@@ -547,6 +553,66 @@ export class InboundSync {
     }
 
     return { mailbox, events: { vanishedUids, flagUpdates } };
+  }
+
+  /**
+   * Settle rows a move left in this folder without a UID and nothing queued to give them one
+   * -- the move's write-back failed for good, or the entry was dead-lettered. Such a row is
+   * invisible to every diff, which only reads rows that have a UID, so it would stay forever.
+   *
+   * Each is looked up by Message-ID in the folder. A UID no row holds is adopted, so the next
+   * diff does not fetch the message a second time; a UID a row already holds means the folder
+   * mirrors the message twice, and the placeholder is folded into the existing row. A message
+   * the folder does not hold is left alone: nothing here proves it is gone.
+   */
+  private async resolveStrandedMoves(folderId: string, folderImapName: string): Promise<void> {
+    const stranded = await sql<{ id: string; message_id: string }>`
+      SELECT m.id, m.message_id FROM messages m
+      WHERE m.folder_id = ${folderId}
+        AND m.imap_uid IS NULL
+        AND m.expunged_at IS NULL
+        AND m.message_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM sync_queue sq
+          WHERE sq.message_id = m.id AND sq.status IN ('pending', 'processing', 'failed')
+        )
+    `.execute(this.db);
+    if (stranded.rows.length === 0) return;
+
+    const held = new Set(
+      (
+        await this.db
+          .selectFrom("messages")
+          .select("imap_uid")
+          .where("folder_id", "=", folderId)
+          .where("imap_uid", "is not", null)
+          .execute()
+      ).map((r) => Number(r.imap_uid)),
+    );
+
+    const settled: { messageId: string; uid: number }[] = [];
+    const lock = await this.client.getMailboxLock(folderImapName);
+    try {
+      for (const row of stranded.rows) {
+        const uids = await this.client.client.search(
+          { header: { "message-id": row.message_id } },
+          { uid: true },
+        );
+        if (!uids || uids.length === 0) continue;
+        const free = uids.filter((u) => !held.has(u));
+        const uid = free.length > 0 ? Math.max(...free) : Math.max(...uids);
+        held.add(uid);
+        settled.push({ messageId: row.id, uid });
+      }
+    } finally {
+      lock.release();
+    }
+
+    const folded = await settleMovedUids(this.db, settled);
+    log.info(
+      { folderId, folderImapName, adopted: settled.length - folded.length, folded: folded.length },
+      "Resolved moved messages left without a UID",
+    );
   }
 
   /**

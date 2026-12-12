@@ -11,6 +11,7 @@ import { syncFlagsToImap } from "../protocol/flag-sync.js";
 import { createFolder, deleteFolder } from "../protocol/folder-ops.js";
 import { updateFlags } from "../protocol/message-sync.js";
 import { moveMessages } from "../protocol/move-handler.js";
+import { settleMovedUids } from "../protocol/moved-uid.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay } from "../util/retry.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
@@ -720,8 +721,12 @@ export class OutboundProcessor {
       }
 
       if (landed.length > 0) {
-        await this.writeBackMovedUidsBatch(
-          landed.map(({ entry, newUid }) => ({ messageId: entry.message_id as string, newUid })),
+        await settleMovedUids(
+          this.db,
+          landed.map(({ entry, newUid }) => ({
+            messageId: entry.message_id as string,
+            uid: newUid,
+          })),
         );
         const landedEntries = landed.map((l) => l.entry);
         await this.markCompletedBatch(landedEntries);
@@ -924,40 +929,6 @@ export class OutboundProcessor {
     );
   }
 
-  /** Record the UID the server gave a moved message; completes the optimistic move. */
-  private async writeBackMovedUid(messageId: string, newUid: number): Promise<void> {
-    // Itself a sync-engine write, so it must not re-trigger move detection.
-    await withSyncWriter(this.db, (trx) =>
-      trx
-        .updateTable("messages")
-        .set({ imap_uid: String(newUid) })
-        .where("id", "=", messageId)
-        .execute(),
-    );
-  }
-
-  /**
-   * The UID write-back for a whole group of successful moves, in one statement rather
-   * than one UPDATE per message. Each row gets a different value, so this needs a
-   * VALUES list rather than a single SET -- a plain `WHERE id = ANY(...)` can only write
-   * the same value to every row it matches.
-   */
-  private async writeBackMovedUidsBatch(
-    updates: { messageId: string; newUid: number }[],
-  ): Promise<void> {
-    if (updates.length === 0) return;
-    await withSyncWriter(this.db, (trx) =>
-      sql`
-        UPDATE messages AS m
-        SET imap_uid = v.uid
-        FROM (VALUES ${sql.join(
-          updates.map((u) => sql`(${u.messageId}::uuid, ${String(u.newUid)}::bigint)`),
-        )}) AS v(id, uid)
-        WHERE m.id = v.id
-      `.execute(trx),
-    );
-  }
-
   /**
    * Work out what happened to a move the server accepted without naming a new UID.
    *
@@ -1004,7 +975,7 @@ export class OutboundProcessor {
       return;
     }
 
-    await this.writeBackMovedUid(entry.message_id, foundUid);
+    await settleMovedUids(this.db, [{ messageId: entry.message_id, uid: foundUid }]);
     await this.markCompleted(entry);
     await this.logAudit(accountId, entry, { recoveredUid: foundUid });
     log.info(
