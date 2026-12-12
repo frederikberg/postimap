@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-12
+
+### Security
+- Updated undici (8.14.1) for thirteen advisories, among them GHSA-fgj4-8x8v-fqhm, GHSA-5p8q-mfqp-v63m and GHSA-v75p-g438-v7rr.
+
 ## [1.13.1] - 2026-12-12
 
 ### Changed
