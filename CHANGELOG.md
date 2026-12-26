@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.13.7] - 2026-12-26
+
+### Security
+- Updated mailparser (3.15.13), whose bundled HTML packages carry the domutils fix for CVE-2026-145164 and CVE-2026-145165.
+
+### Fixed
+- A `send` with a recipient that is not a readable address (`a@b@example.com`, a bare name) dead-letters with that recipient named in `error` and reaches nobody. nodemailer leaves such a recipient out of the envelope silently, so the mail went to the others only and was marked `sent`.
+
+### Changed
+- Updated nodemailer (10.6.11), postgres (4.3.0) and tsdav (2.5.3).
+
 ## [1.13.6] - 2026-12-19
 
 ### Changed
