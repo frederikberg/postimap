@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Updated mailparser (3.15.14).
+
 ## [1.13.7] - 2026-12-26
 
 ### Security
