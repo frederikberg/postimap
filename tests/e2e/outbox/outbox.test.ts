@@ -468,6 +468,22 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     expect(delivered.HTML).toContain(`cid:${cid}`);
   });
 
+  test("a send with one unreadable recipient reaches nobody instead of only the others", async () => {
+    const outboxId = randomUUID();
+    await ctx.pgSql`
+      INSERT INTO outbox (id, account_id, kind, to_addrs, subject, body_text, max_attempts)
+      VALUES (${outboxId}, ${ctx.accountId}, 'send',
+        '["recipient@test.local", "other@typo@test.local"]', 'Half addressed', 'Body', 1)
+    `;
+
+    await makeProcessor().drain(ctx.accountId);
+
+    const row = await ctx.pgSql`SELECT status, error FROM outbox WHERE id = ${outboxId}`;
+    expect(row[0].status).toBe("dead");
+    expect(row[0].error).toContain("other@typo@test.local");
+    expect(await sentCopies("Half addressed")).toHaveLength(0);
+  });
+
   test("a send with no SMTP settings on the account is dead-lettered, not retried forever", async () => {
     const noSmtpCtx = await setupE2EContext({ emailPrefix: "e2e-outbox-nosmtp" });
     try {
