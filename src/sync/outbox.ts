@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import { createTransport } from "nodemailer";
+import addressparser from "nodemailer/lib/addressparser/index.js";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type Mail from "nodemailer/lib/mailer/index.js";
 import type { Subscriber } from "pg-listen";
@@ -77,6 +78,18 @@ function toAddressArray(value: unknown): string[] {
     }
   }
   return [];
+}
+
+/**
+ * The recipients nodemailer reads no single mailbox from. It leaves those out of the envelope
+ * without a word, so the mail would go to everyone else and count as sent.
+ */
+function unreadableRecipients(addresses: string[]): string[] {
+  return addresses.flatMap((address) =>
+    addressparser(address, { flatten: true })
+      .filter((parsed) => !parsed.address)
+      .map((parsed) => parsed.name || address),
+  );
 }
 
 /**
@@ -439,6 +452,13 @@ export class OutboxProcessor {
     if (entry.kind === "send" && !alreadySent) {
       if (!account.smtp_host || !account.smtp_port) {
         await this.markDead(entry, "No SMTP settings configured for this account");
+        return;
+      }
+      const unreadable = unreadableRecipients(
+        [entry.to_addrs, entry.cc_addrs, entry.bcc_addrs].flatMap(toAddressArray),
+      );
+      if (unreadable.length > 0) {
+        await this.markDead(entry, `Not a valid recipient address: ${unreadable.join(", ")}`);
         return;
       }
       smtp = { host: account.smtp_host, port: account.smtp_port };

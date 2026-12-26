@@ -988,7 +988,9 @@ VALUES ($1, 'send', '["them@example.com"]', 'Hello', 'Hi there.');
 (retries exhausted); watch for the `outbox`/`update` event with `changed: ["status"]`.
 `accounts.smtp_host`/`smtp_port`/`smtp_user`/`smtp_password` must be set for `kind =
 'send'` -- an account with only IMAP configured can still receive drafts, but a `send`
-row on it dead-letters immediately with a clear `error`.
+row on it dead-letters immediately with a clear `error`. So does a `send` where any entry of
+`to_addrs`, `cc_addrs` or `bcc_addrs` is not a readable address (`a@b@example.com`, a bare
+name): it goes to none of the recipients rather than to only some of them.
 
 Attach a file by inserting into `outbox_attachments` before the row is picked up:
 
