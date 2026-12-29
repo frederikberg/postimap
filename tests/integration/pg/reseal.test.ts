@@ -284,6 +284,21 @@ describe("moving everything to a new key", () => {
     await sql`DELETE FROM account_keys WHERE retired_at IS NOT NULL AND account_id = ${mail}`;
   });
 
+  test("a write that is being committed when the job comes to its row is not undone", async () => {
+    const marked = sealOf(mail).sealText("message.keywords", '["committed last"]');
+    const job = await changeLocks();
+    let running: Promise<void> | undefined;
+    await sql.begin(async (tx) => {
+      await tx`UPDATE messages SET keywords = ${marked}`;
+      running = job.run(mail);
+      await waitFor(async () => (await sql`SELECT 1 FROM pg_locks WHERE NOT granted`).length > 0, {
+        timeout: 10_000,
+      });
+    });
+    await running;
+    expect([...(await values()).values()].map(({ text }) => text)).toContain('["committed last"]');
+  });
+
   test("a write under the old key after the job: the key stays until that is moved too", async () => {
     const late = sealOf(mail).sealText("folder.display_name", "written much later");
     const job = await changeLocks();
