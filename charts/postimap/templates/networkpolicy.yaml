@@ -10,8 +10,32 @@ spec:
     matchLabels:
       {{- include "postimap.selectorLabels" . | nindent 6 }}
   policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.restrictEgress }}
     - Egress
+    {{- end }}
+  ingress:
+    # Health only; it says nothing about anybody's mail.
+    - ports:
+        - protocol: TCP
+          port: {{ include "postimap.healthPort" . }}
+    # Where the keeper reads the key it seals to.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.keeper.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.keeper.recipientPort }}
+  {{- if .Values.networkPolicy.restrictEgress }}
   egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml .Values.keeper.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.keeper.port }}
     {{- if .Values.networkPolicy.allowDNS }}
     - to:
         - namespaceSelector: {}
@@ -24,4 +48,5 @@ spec:
     {{- with .Values.networkPolicy.egress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- end }}
 {{- end }}

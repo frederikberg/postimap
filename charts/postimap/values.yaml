@@ -27,11 +27,9 @@ nameOverride: ""
 fullnameOverride: ""
 
 serviceAccount:
-  # -- Create a ServiceAccount for the pod.
+  # -- Create a ServiceAccount for the pod. The keeper knows PostIMAP by it, so it must belong to
+  # this pod alone. No token for the Kubernetes API is ever mounted.
   create: true
-  # -- Automount the ServiceAccount token. PostIMAP never talks to the
-  # Kubernetes API, so this can safely stay false if you set your own name.
-  automount: false
   annotations: {}
   # -- Name of the ServiceAccount to use. Generated from the fullname template if not set.
   name: ""
@@ -39,11 +37,13 @@ serviceAccount:
 podAnnotations: {}
 podLabels: {}
 
+# -- A user id of its own: the kernel counts locked memory, where keys lie, per user id across all
+# containers of a node.
 podSecurityContext:
   runAsNonRoot: true
-  runAsUser: 1000
-  runAsGroup: 1000
-  fsGroup: 1000
+  runAsUser: 10002
+  runAsGroup: 10002
+  fsGroup: 10002
   seccompProfile:
     type: RuntimeDefault
 
@@ -136,24 +136,41 @@ podDisruptionBudget:
   # minAvailable: 1
   maxUnavailable: 1
 
-# -- Restricts egress traffic from the pod. Only useful with a CNI that
-# enforces NetworkPolicy (e.g. Cilium, Calico). PostIMAP only ever makes
-# outbound connections (to PostgreSQL and to IMAP/SMTP servers) and serves
-# no inbound traffic besides its own health port, so this is a reasonable
-# workload to lock down.
+# -- The keeper: the service that holds people's unlocked keys. The mail-verdict chart installs it.
+# PostIMAP has to run in the same namespace, and that chart has to know the name of this one's
+# shape ConfigMap (`keeper.syncShape` there, `<fullname>-shape` here).
+keeper:
+  # -- Its headless Service, a name that lists every copy.
+  host: mail-verdict-keeper
+  port: 8090
+  # -- Audience of the token this pod shows; the keeper accepts no other.
+  audience: mail-verdict-keeper
+  # -- Labels of the keeper's pods, for the NetworkPolicy.
+  podLabels:
+    app.kubernetes.io/name: mail-verdict-keeper
+  # -- Where this pod shows the keeper the public key that account keys are sealed to.
+  recipientPort: 8091
+
+# -- TLS to PostgreSQL.
+databaseTls:
+  # -- Refuse a connection without TLS. Turn it off only for a server that cannot do it: message
+  # content is encrypted before it is sent, dates, sizes and ids are not.
+  enabled: true
+  # -- Secret with the CA that signed the server's certificate (CloudNativePG: `<cluster>-ca`).
+  # Without it the connection is encrypted and the server's name is not checked.
+  caSecret:
+    name: ""
+    key: ca.crt
+
 networkPolicy:
-  # -- When enabled with no egress rules configured below, the pod loses ALL
-  # outbound connectivity except DNS (empty `egress: []` under
-  # `policyTypes: [Egress]` means deny-all, not allow-all) -- it will not be
-  # able to reach PostgreSQL or any IMAP/SMTP server. Always set
-  # `networkPolicy.egress` to your PostgreSQL and mail server destinations
-  # in the same values file where you flip this on.
-  enabled: false
-  # -- Allow DNS resolution (kube-dns/CoreDNS) -- almost always required
-  # alongside custom egress rules below.
+  # -- Admits the health port from anywhere and the recipient port from the keeper only. Needs a
+  # CNI that enforces NetworkPolicy (Cilium, Calico).
+  enabled: true
+  # -- Restrict outgoing traffic as well: to the keeper, DNS and what `egress` lists. An empty
+  # list then cuts PostIMAP off from PostgreSQL and every mail server.
+  restrictEgress: false
   allowDNS: true
-  # -- Egress rules, `NetworkPolicySpec.egress` syntax. Narrow this to your
-  # PostgreSQL and mail server destinations.
+  # -- Egress rules, `NetworkPolicySpec.egress` syntax: your PostgreSQL and mail servers.
   egress: []
   # - to:
   #     - podSelector:
@@ -234,11 +251,6 @@ secret:
   create: false
   # -- PostgreSQL password. Required when secret.create is true.
   dbPassword: ""
-  # -- AES-256-GCM key (64 hex chars) for encrypting stored IMAP/SMTP
-  # account credentials at rest. Optional -- omitted, credentials are stored
-  # as plaintext in PostgreSQL. Generate with:
-  # node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-  encryptionKey: ""
 
 # -- Name of a pre-existing Secret to use instead of `secret.create`. Must
 # contain the keys named in `existingSecretKeys` below.
@@ -246,4 +258,3 @@ existingSecret: ""
 
 existingSecretKeys:
   dbPassword: DB_PASSWORD
-  encryptionKey: ENCRYPTION_KEY

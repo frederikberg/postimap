@@ -1,3 +1,6 @@
+{{- /* TLS to the database comes from databaseTls; what `config` says itself wins. */}}
+{{- $ssl := dict "enabled" .Values.databaseTls.enabled "reject_unauthorized" (ne .Values.databaseTls.caSecret.name "") }}
+{{- $config := mustMergeOverwrite (dict "database" (dict "ssl" $ssl)) (deepCopy .Values.config) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,4 +9,4 @@ metadata:
     {{- include "postimap.labels" . | nindent 4 }}
 data:
   config.override.yaml: |
-    {{- .Values.config | toYaml | nindent 4 }}
+    {{- $config | toYaml | nindent 4 }}

@@ -1,45 +1,17 @@
-# Example CloudNativePG Cluster providing the PostgreSQL database this chart
-# points at. Not applied by this chart -- PostgreSQL is deliberately not a
-# chart dependency (see the chart README). Apply this yourself, once, in the
-# CloudNativePG operator's docs: https://cloudnative-pg.io/documentation/
+# Example CloudNativePG Cluster providing the PostgreSQL database this chart points at. Not
+# applied by the chart: apply it yourself, once, before installing. The operator's documentation:
+# https://cloudnative-pg.io/documentation/
 #
-# This creates one CNPG Cluster with two login roles: `postimap` (owns the
-# schema, runs migrations at startup -- needs CREATEDB/schema-owner-equivalent
-# privileges within its own database) and `postimap_consumer` (the consuming
-# application's own role). Keeping these separate means the application can
-# never alter PostIMAP's schema, and a bug in the application's SQL can't
-# touch other databases in the cluster.
+# Two login roles: `postimap` owns the database and runs PostIMAP's migrations at startup;
+# `postimap_consumer` is the consuming application's own role. Keeping them apart means the
+# application cannot alter PostIMAP's schema.
 #
-# The write contract itself lives in a third role, `postimap_app`, which
-# PostIMAP's migrations create as NOLOGIN and grant the exact columns a
-# consumer may write. Nothing logs in as it; a consumer's login role is
-# granted membership in it instead -- see the bootstrap step further down.
-apiVersion: postgresql.cnpg.io/v1
-kind: Cluster
-metadata:
-  name: postimap-db
-spec:
-  instances: 3
-  storage:
-    size: 10Gi
-  bootstrap:
-    initdb:
-      database: postimap
-      owner: postimap
-      secret:
-        name: postimap-db-owner-credentials
-  managed:
-    roles:
-      - name: postimap_consumer
-        ensure: present
-        login: true
-        passwordSecret:
-          name: postimap-consumer-credentials
----
-# CNPG generates the `postimap` owner role's password itself when the
-# secret referenced by `bootstrap.initdb.secret.name` doesn't already exist
-# -- create it up front instead if you want a known password to feed into
-# this chart's `secret.dbPassword` / `existingSecret`.
+# What a consumer may read and write lives in a third role, `postimap_app`. Nothing logs in as it.
+# PostIMAP's migration gives it the grants (docs/consumer-contract.md) and would create it, which
+# takes CREATEROLE; it is created here instead, together with the consumer's membership, so that no
+# step is left for after the first start.
+#
+# The passwords are examples: replace both.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -56,16 +28,33 @@ metadata:
 type: kubernetes.io/basic-auth
 stringData:
   username: postimap_consumer
-  password: replace-with-a-generated-password
+  password: replace-with-another-generated-password
 ---
-# Bootstrap step. Run once against the `postimap` database, and only after
-# PostIMAP has started at least once -- its migrations create `postimap_app`,
-# so running this first fails with "role postimap_app does not exist".
-#
-#   GRANT CONNECT ON DATABASE postimap TO postimap_consumer;
-#   GRANT postimap_app TO postimap_consumer;
-#
-# That is the whole bootstrap. The individual table and column grants come
-# with membership in `postimap_app` and are maintained by the migrations, so
-# there is nothing here to keep in step with the schema; see
-# docs/consumer-contract.md for what membership actually permits.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: postimap-db
+spec:
+  instances: 3
+  storage:
+    size: 10Gi
+  bootstrap:
+    initdb:
+      database: postimap
+      owner: postimap
+      secret:
+        name: postimap-db-owner-credentials
+      # Run in the new database, not in `postgres`.
+      postInitApplicationSQL:
+        - CREATE ROLE postimap_app NOLOGIN
+        - CREATE ROLE postimap_consumer LOGIN IN ROLE postimap_app
+  managed:
+    roles:
+      # Gives the role its password.
+      - name: postimap_consumer
+        ensure: present
+        login: true
+        inRoles:
+          - postimap_app
+        passwordSecret:
+          name: postimap-consumer-credentials
