@@ -297,6 +297,8 @@ function sealAttachment(seal: AccountSeal, att: ParsedAttachment) {
  *
  * Everything is sealed before the transaction opens, so that none stays open while a large
  * message is encrypted.
+ *
+ * A row the app has a write queued for keeps its marks, as in {@link updateFlags}.
  */
 async function storeMessage(
   db: Kysely<Database>,
@@ -343,7 +345,10 @@ async function storeMessage(
   if (mirrored) {
     await withSyncWriter(
       db,
-      (trx) => trx.updateTable("messages").set(marks).where("id", "=", existing.id).execute(),
+      async (trx) => {
+        if (await isQueued(trx, folderId, msg.uid)) return;
+        await trx.updateTable("messages").set(marks).where("id", "=", existing.id).execute();
+      },
       { backfill: options.backfill },
     );
     return;
@@ -364,7 +369,7 @@ async function storeMessage(
   await withSyncWriter(
     db,
     async (trx) => {
-      const stored = await trx
+      const inserted = await trx
         .insertInto("messages")
         .values({
           ...columns,
@@ -376,15 +381,30 @@ async function storeMessage(
           thread_id: await resolveThreadId(trx, seal.accountId, ancestorHashes),
           keywords,
         })
-        .onConflict((oc) =>
-          oc.columns(["folder_id", "imap_uid"]).doUpdateSet({ ...columns, ...marks }),
-        )
+        .onConflict((oc) => oc.columns(["folder_id", "imap_uid"]).doNothing())
         .returning("id")
-        .executeTakeFirstOrThrow();
+        .executeTakeFirst();
+
+      let stored = inserted;
+      if (!stored) {
+        const queued = await isQueued(trx, folderId, msg.uid);
+        stored = await trx
+          .selectFrom("messages")
+          .select("id")
+          .where("folder_id", "=", folderId)
+          .where("imap_uid", "=", String(msg.uid))
+          .forUpdate()
+          .executeTakeFirstOrThrow();
+        await trx
+          .updateTable("messages")
+          .set(queued ? columns : { ...columns, ...marks })
+          .where("id", "=", stored.id)
+          .execute();
+      }
 
       // A message re-synced into truncated form drops whatever attachments an earlier,
       // untruncated sync stored: they would dangle off a row that claims to carry none.
-      if (existing) {
+      if (!inserted) {
         await trx.deleteFrom("attachments").where("message_id", "=", stored.id).execute();
       }
       for (const attachment of attachments) {
@@ -465,7 +485,11 @@ export async function updateFlags(
   return withSyncWriter(db, async (trx) => {
     let changed = 0;
     const queued = options.yieldToQueued
-      ? await lockAndFindQueued(trx, folderId, flagChanges)
+      ? await lockAndFindQueued(
+          trx,
+          folderId,
+          flagChanges.map((change) => change.uid),
+        )
       : new Set<number>();
     for (const change of flagChanges) {
       if (queued.has(change.uid)) continue;
@@ -515,14 +539,13 @@ export async function updateFlags(
 async function lockAndFindQueued(
   trx: Kysely<Database>,
   folderId: string,
-  changes: FlagChange[],
+  uids: number[],
 ): Promise<Set<number>> {
-  const uids = changes.map((change) => String(change.uid));
   const rows = await trx
     .selectFrom("messages")
     .select(["id", "imap_uid"])
     .where("folder_id", "=", folderId)
-    .where("imap_uid", "in", uids)
+    .where("imap_uid", "in", uids.map(String))
     .orderBy("id")
     .forUpdate()
     .execute();
@@ -539,6 +562,11 @@ async function lockAndFindQueued(
     .execute();
   const ids = new Set(unsettled.map((entry) => entry.message_id));
   return new Set(rows.filter((row) => ids.has(row.id)).map((row) => Number(row.imap_uid)));
+}
+
+/** Whether one message has an outbound write that is not settled. Locks its row. */
+async function isQueued(trx: Kysely<Database>, folderId: string, uid: number): Promise<boolean> {
+  return (await lockAndFindQueued(trx, folderId, [uid])).has(uid);
 }
 
 /**
