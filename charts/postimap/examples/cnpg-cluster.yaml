@@ -48,6 +48,7 @@ spec:
       postInitApplicationSQL:
         - CREATE ROLE postimap_app NOLOGIN
         - CREATE ROLE postimap_consumer LOGIN IN ROLE postimap_app
+        - GRANT CONNECT ON DATABASE postimap TO postimap_consumer
   managed:
     roles:
       # Gives the role its password.
