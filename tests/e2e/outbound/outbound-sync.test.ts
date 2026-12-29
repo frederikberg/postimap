@@ -234,13 +234,14 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     await refreshSharedClient();
     await makeProcessor().drain(ctx.accountId);
 
-    const coalescedAudits = await openRows(
+    const audits = await openRows(
       "sync_audit",
       ctx.pgSql`
       SELECT * FROM sync_audit
-      WHERE message_id = ${msgId} AND detail::text LIKE '%coalesced%'
+      WHERE message_id = ${msgId}
     `,
     );
+    const coalescedAudits = audits.filter((row) => row.detail?.coalesced === true);
     expect(coalescedAudits.length).toBeGreaterThanOrEqual(1);
 
     const totalCompleted = await ctx.pgSql`
@@ -255,13 +256,19 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(uniqueSubject, "Body for outbound keyword test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject, keywords: "{}" }))}`;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject }))}`;
 
     // App sets a custom label -- previously dead-lettered on first touch since the
     // trigger enqueued {keywords_old, keywords_new} instead of the {flag} shape the
-    // outbound flag machinery understands.
+    // outbound flag machinery understands. A consumer writes the sealed list and its
+    // hashes together.
+    const seal = sealOf(ctx.accountId);
     await ctx.pgSql`
-      UPDATE messages SET keywords = ARRAY['CustomLabel'] WHERE id = ${msgId}
+      UPDATE messages SET ${ctx.pgSql({
+        keywords: seal.sealList("message.keywords", ["CustomLabel"]),
+        keywords_hashes: seal.keywordHashes(["CustomLabel"]),
+      })}
+      WHERE id = ${msgId}
     `;
 
     const queueRows = await ctx.pgSql`
@@ -269,7 +276,11 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     `;
     expect(queueRows).toHaveLength(1);
     expect(queueRows[0].action).toBe("flag_add");
-    expect(queueRows[0].payload).toEqual({ flag: "CustomLabel" });
+    // A tag travels in the payload only in its encrypted form, named by its hash.
+    const payload = queueRows[0].payload as { keyword_hash: string; keywords: string };
+    const words = seal.openJson<string[]>("message.keywords", Buffer.from(payload.keywords, "hex"));
+    expect(words).toEqual(["CustomLabel"]);
+    expect(payload.keyword_hash).toBe(seal.keywordHashes(["CustomLabel"])[0].toString("hex"));
 
     await refreshSharedClient();
     await makeProcessor().drain(ctx.accountId);
@@ -320,25 +331,20 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     await refreshSharedClient();
     await makeProcessor().drain(ctx.accountId);
 
-    const [note] = await ctx.pgSql<
-      {
-        action: string;
-        error: string | null;
-        reverted_at: Date | null;
-        acknowledged_at: Date | null;
-        detail: { subject?: string; header_message_id?: string } | null;
-      }[]
-    >`
-      SELECT action, error, reverted_at, acknowledged_at, detail
+    const [note] = await openRows(
+      "sync_notifications",
+      ctx.pgSql`
+      SELECT account_id, action, error, reverted_at, acknowledged_at, detail
       FROM sync_notifications WHERE account_id = ${ctx.accountId} AND message_id = ${msgId}
-    `;
+    `,
+    );
     expect(note).toBeDefined();
     expect(note.action).toBe("flag_add");
     expect(note.error).toContain("flag");
     expect(note.acknowledged_at).toBeNull();
     // Captured at write time so the row still renders after retention removes the message.
     expect(note.detail?.subject).toBe(subject);
-    expect(note.detail?.header_message_id).toContain("@test.local");
+    expect(note.detail?.message_id).toContain("@test.local");
 
     expect(note.reverted_at).not.toBeNull();
     const [row] = await ctx.pgSql<{ is_seen: boolean }[]>`
