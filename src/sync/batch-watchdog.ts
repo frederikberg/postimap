@@ -64,6 +64,8 @@ export interface BatchWatchdogOptions {
   schedule: (accountId: string) => void;
   /** Active accounts holding rows that have been due for at least `stallSeconds`. */
   overdue: (stallSeconds: number) => Promise<OverdueAccount[]>;
+  /** Every row marked as being worked on. */
+  processing: () => Promise<{ id: string; accountId: string }[]>;
   /** Anything else a sweep reports. */
   sweepExtra?: (stallSeconds: number) => Promise<void>;
 }
@@ -81,6 +83,10 @@ export interface BatchWatchdogOptions {
  */
 export class BatchWatchdog {
   private runs = new Map<string, BatchRun>();
+  /** Given up on, but still at work on what they had taken. */
+  private abandoned = new Set<BatchRun>();
+  /** Rows the last sweep found marked as being worked on by nobody. */
+  private unheld = new Set<string>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private sweepRun: { startedAt: number } | null = null;
   /** Accounts already reported as holding rows back, so a long outage logs once. */
@@ -126,7 +132,7 @@ export class BatchWatchdog {
 
   end(accountId: string, run: BatchRun): void {
     if (this.runs.get(accountId) === run) this.runs.delete(accountId);
-    if (run.abandoned) {
+    if (this.abandoned.delete(run)) {
       this.opts.log.warn(
         { accountId, settledAfterMs: Date.now() - run.progressAt },
         `Abandoned ${this.opts.label.toLowerCase()} batch settled`,
@@ -138,6 +144,7 @@ export class BatchWatchdog {
     const { label, log } = this.opts;
     run.abandoned = true;
     this.runs.delete(accountId);
+    this.abandoned.add(run);
     const released = [...run.unstarted];
     run.unstarted.clear();
 
@@ -202,5 +209,31 @@ export class BatchWatchdog {
     this.reportedWaiting = waiting;
 
     await this.opts.sweepExtra?.(stallSeconds);
+    await this.releaseUnheld();
+  }
+
+  /**
+   * Rows marked as being worked on that no batch holds: the database went away in the moment
+   * their outcome, or the claim itself, was written. Nobody would touch them again before the
+   * next start. Two sweeps have to agree, since a claim is committed a moment before the
+   * batch learns of it.
+   */
+  private async releaseUnheld(): Promise<void> {
+    const runs = [...this.runs.values(), ...this.abandoned];
+    const rows = (await this.opts.processing()).filter(
+      ({ id }) => !runs.some((run) => run.unstarted.has(id) || run.current.includes(id)),
+    );
+    const lost = rows.filter(({ id }) => this.unheld.has(id));
+    this.unheld = new Set(rows.map(({ id }) => id));
+    if (lost.length === 0) return;
+
+    this.opts.log.error(
+      { ids: lost.map(({ id }) => id) },
+      `${this.opts.label} rows nobody works on, returning them to the queue`,
+    );
+    await this.opts.release(lost.map(({ id }) => id));
+    for (const accountId of new Set(lost.map((row) => row.accountId))) {
+      this.opts.schedule(accountId);
+    }
   }
 }
