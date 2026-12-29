@@ -127,7 +127,7 @@ export class ImapClient extends EventEmitter<ImapClientEvents> {
 
     await flow.connect();
     established = true;
-    this.log.info({ host: this.opts.host, port: this.opts.port }, "Connected");
+    this.log.info("Connected");
     this.emit("connected");
   }
 

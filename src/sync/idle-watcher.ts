@@ -51,7 +51,7 @@ export class IdleWatcher {
       if (wanted.has(folder)) continue;
       this.connections.delete(folder);
       await idle.stop().catch((err) => {
-        log.warn({ err, folder }, "Error stopping IDLE connection");
+        log.warn({ err }, "Error stopping IDLE connection");
       });
     }
 
@@ -67,7 +67,7 @@ export class IdleWatcher {
       this.connections.set(folder, idle);
       // Start without awaiting — each folder connects independently
       idle.start().catch((err) => {
-        log.error({ err, folder }, "Failed to start IDLE for folder");
+        log.error({ err }, "Failed to start IDLE for folder");
       });
     }
   }
@@ -82,7 +82,7 @@ export class IdleWatcher {
     for (const [folder, idle] of this.connections) {
       promises.push(
         idle.stop().catch((err) => {
-          log.warn({ err, folder }, "Error stopping IDLE connection");
+          log.warn({ err }, "Error stopping IDLE connection");
         }),
       );
     }
@@ -159,7 +159,7 @@ class FolderIdle {
       await this.createConnection();
       await this.runIdleLoop();
     } catch (err) {
-      log.error({ err, folder: this.folder }, "IDLE connection error");
+      log.error({ err }, "IDLE connection error");
       if (!this.stopped) {
         await this.reconnectWithBackoff();
       }
@@ -197,16 +197,16 @@ class FolderIdle {
     this.client = new ImapFlow(flowOpts);
 
     this.client.on("close", () => {
-      log.info({ folder: this.folder }, "IDLE connection closed");
+      log.info("IDLE connection closed");
       if (!this.stopped) {
         this.reconnectWithBackoff().catch((err) => {
-          log.error({ err, folder: this.folder }, "Reconnect failed");
+          log.error({ err }, "Reconnect failed");
         });
       }
     });
 
     this.client.on("error", (err: Error) => {
-      log.warn({ err, folder: this.folder }, "IDLE connection error");
+      log.warn({ err }, "IDLE connection error");
     });
 
     // Notify on EXISTS (new messages), EXPUNGE (deleted), FLAGS (changed)
@@ -223,7 +223,7 @@ class FolderIdle {
     });
 
     await this.client.connect();
-    log.info({ folder: this.folder, host }, "IDLE connection established");
+    log.info("IDLE connection established");
 
     // Open the folder
     await this.client.mailboxOpen(this.folder);
@@ -239,7 +239,7 @@ class FolderIdle {
         await this.idlePromise;
       } catch (err) {
         if (!this.stopped) {
-          log.warn({ err, folder: this.folder }, "IDLE interrupted");
+          log.warn({ err }, "IDLE interrupted");
         }
       } finally {
         this.idlePromise = null;
@@ -260,7 +260,7 @@ class FolderIdle {
    * duplicates collapse. Same shape as the outbound processor's per-account guard.
    */
   private handleNotification(): void {
-    log.debug({ folder: this.folder }, "IDLE notification received");
+    log.debug("IDLE notification received");
     if (this.notifying) {
       this.notifyAgain = true;
       return;
@@ -274,7 +274,7 @@ class FolderIdle {
           await this.onNotification(this.folder);
         } while (this.notifyAgain && !this.stopped);
       } catch (err) {
-        log.error({ err, folder: this.folder }, "Notification handler error");
+        log.error({ err }, "Notification handler error");
       } finally {
         this.notifying = false;
       }
@@ -285,7 +285,7 @@ class FolderIdle {
     this.clearRestartTimer();
     this.restartTimer = setTimeout(() => {
       if (this.client?.idling && !this.stopped) {
-        log.debug({ folder: this.folder }, "Restarting IDLE (periodic)");
+        log.debug("Restarting IDLE (periodic)");
         // Breaking IDLE by issuing NOOP, which causes idle() promise to resolve
         this.client.noop().catch(() => {});
       }
@@ -329,10 +329,7 @@ class FolderIdle {
         jitter: true,
       });
 
-      log.info(
-        { folder: this.folder, attempt: attempt + 1, delayMs: Math.round(delay) },
-        "Reconnecting IDLE",
-      );
+      log.info({ attempt: attempt + 1, delayMs: Math.round(delay) }, "Reconnecting IDLE");
 
       await new Promise((resolve) => setTimeout(resolve, delay));
 
@@ -366,18 +363,18 @@ class FolderIdle {
           attempt = -1;
         }
       } catch (err) {
-        log.warn({ err, folder: this.folder, attempt: attempt + 1 }, "Reconnect attempt failed");
+        log.warn({ err, attempt: attempt + 1 }, "Reconnect attempt failed");
       }
     }
 
     // Reconnection stopping is the one failure here that leaves nothing behind: the folder
     // quietly stops being real-time while still syncing on the interval, so nothing looks
     // broken and nobody is told. Say so.
-    log.error({ folder: this.folder }, "All IDLE reconnect attempts exhausted");
+    log.error("All IDLE reconnect attempts exhausted");
     if (this.onGiveUp && !this.stopped) {
       await this.onGiveUp(this.folder, `IDLE gave up after ${maxRetries} reconnect attempts`).catch(
         (err) => {
-          log.error({ err, folder: this.folder }, "Failed to report an abandoned IDLE watch");
+          log.error({ err }, "Failed to report an abandoned IDLE watch");
         },
       );
     }
