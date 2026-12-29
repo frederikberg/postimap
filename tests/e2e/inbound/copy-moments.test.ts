@@ -117,6 +117,7 @@ describe("E2E: a copy cut short in the middle leaves no hole", () => {
     await ctx.start();
     await ctx.reaches("active");
     await mirrors(["old"]);
+    await ctx.copied();
     const pause = await pauseAt(ctx.pgSql, { table: "messages", event: "INSERT", after: 5 });
     await put("INBOX", names(12));
     await pause.reached();
@@ -173,6 +174,7 @@ describe("E2E: old mail copied again stays old", () => {
     await ctx.start();
     await ctx.reaches("active");
     await mirrors(subjects);
+    await ctx.copied();
     await forget();
   }
 
