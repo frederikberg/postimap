@@ -88,7 +88,7 @@ async function insertFolder(folderId: string, imapName: string): Promise<void> {
   await insertMirroredFolder(
     pgSql,
     (tx) =>
-      tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: imapName, display_name: imapName, special_use: null, uidvalidity: "1", uidnext: "3", highestmodseq: "1790852409189002200" }))}`,
+      tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: imapName, display_name: imapName, special_use: null, uidvalidity: "1", uidnext: "3", highestmodseq: "1790852409189002200", initial_sync_done: true }))}`,
   );
 }
 
