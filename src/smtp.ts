@@ -30,8 +30,8 @@ export function smtpTransportOptions(conn: SmtpConnection): SMTPTransport.Option
 
 /** How a transmission ended. */
 export type Transmission =
-  /** The server took the message. */
-  | { outcome: "accepted" }
+  /** The server took the message, for every recipient but those it `refused`. */
+  | { outcome: "accepted"; refused: LibraryError[] }
   /** Nothing left: the server never saw the end of the message, or it said no. */
   | { outcome: "not sent"; err: unknown }
   /** The server may have the whole message and gave no answer that settles it. */
@@ -71,10 +71,10 @@ export async function transmit(
     },
   };
   try {
-    await new Promise<void>((resolve, reject) => {
-      transport.send(mail as never, (err: Error | null) => (err ? reject(err) : resolve()));
+    const info = await new Promise<SMTPTransport.SentMessageInfo | undefined>((resolve, reject) => {
+      transport.send(mail as never, (err, sent) => (err ? reject(err) : resolve(sent)));
     });
-    return { outcome: "accepted" };
+    return { outcome: "accepted", refused: (info?.rejectedErrors ?? []) as LibraryError[] };
   } catch (err) {
     failed = true;
     // Still being written when the connection broke: over before the caller takes it back.
