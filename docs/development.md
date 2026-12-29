@@ -55,7 +55,8 @@ Eight layers, fastest first:
 
 CI runs every layer on every pull request (`.github/workflows/ci.yaml`): the e2e files are
 dealt round-robin in size order over four parallel jobs so no job runs longer than about ten
-minutes, and a separate job builds the keeper image and runs the keeper suite. Chaos and
+minutes, and a separate job builds the keeper image and runs the keeper suite. Another builds the
+production image, starts it with the keeper from `compose.yaml` and waits until it is ready. Chaos and
 Property run nightly and on release tags since they're slow and don't gate merges.
 
 ## Test helpers
