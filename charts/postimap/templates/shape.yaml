@@ -1,0 +1,16 @@
+# What the keeper compares this service's pod with before it hands over a key: whoever may change
+# this ConfigMap decides which pod gets keys. The keeper is told its name (`keeper.syncShape` in
+# the mail-verdict chart).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "postimap.fullname" . }}-shape
+  labels:
+    {{- include "postimap.labels" . | nindent 4 }}
+data:
+  shapes.json: |
+    {{- dict "sync" (dict
+          "serviceAccount" (include "postimap.serviceAccountName" .)
+          "ports" (list (int .Values.keeper.recipientPort))
+          "pod" (include "postimap.podSpec" . | fromYaml)
+        ) | toJson | nindent 4 }}

@@ -3,7 +3,9 @@
   "title": "postimap",
   "type": "object",
   "additionalProperties": true,
-  "required": ["config"],
+  "required": [
+    "config"
+  ],
   "properties": {
     "replicaCount": {
       "type": "integer",
@@ -12,126 +14,306 @@
     },
     "image": {
       "type": "object",
-      "required": ["repository"],
+      "required": [
+        "repository"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
         "pullPolicy": {
           "type": "string",
-          "enum": ["Always", "IfNotPresent", "Never"]
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
         },
-        "tag": { "type": "string" }
+        "tag": {
+          "type": "string"
+        }
       }
     },
     "imagePullSecrets": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["name"],
-        "properties": { "name": { "type": "string" } }
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
       }
     },
-    "nameOverride": { "type": "string" },
-    "fullnameOverride": { "type": "string" },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
     "serviceAccount": {
       "type": "object",
       "properties": {
-        "create": { "type": "boolean" },
-        "automount": { "type": "boolean" },
-        "annotations": { "type": "object" },
-        "name": { "type": "string" }
+        "create": {
+          "type": "boolean"
+        },
+        "annotations": {
+          "type": "object"
+        },
+        "name": {
+          "type": "string"
+        }
       }
     },
-    "podAnnotations": { "type": "object" },
-    "podLabels": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "securityContext": { "type": "object" },
+    "podAnnotations": {
+      "type": "object"
+    },
+    "podLabels": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    },
     "service": {
       "type": "object",
-      "required": ["type", "port"],
+      "required": [
+        "type",
+        "port"
+      ],
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
+          "enum": [
+            "ClusterIP",
+            "NodePort",
+            "LoadBalancer"
+          ]
         },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
       }
     },
-    "resources": { "type": "object" },
-    "livenessProbe": { "type": "object" },
-    "startupProbe": { "type": "object" },
+    "resources": {
+      "type": "object"
+    },
+    "livenessProbe": {
+      "type": "object"
+    },
+    "startupProbe": {
+      "type": "object"
+    },
     "readinessProbe": {
       "type": "object",
-      "required": ["enabled", "path"],
+      "required": [
+        "enabled",
+        "path"
+      ],
       "properties": {
-        "enabled": { "type": "boolean" },
-        "path": { "type": "string", "pattern": "^/" }
+        "enabled": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/"
+        }
       }
     },
-    "nodeSelector": { "type": "object" },
-    "tolerations": { "type": "array" },
-    "affinity": { "type": "object" },
-    "extraVolumes": { "type": "array" },
-    "extraVolumeMounts": { "type": "array" },
-    "extraEnv": { "type": "array" },
-    "extraEnvFrom": { "type": "array" },
+    "nodeSelector": {
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "affinity": {
+      "type": "object"
+    },
+    "extraVolumes": {
+      "type": "array"
+    },
+    "extraVolumeMounts": {
+      "type": "array"
+    },
+    "extraEnv": {
+      "type": "array"
+    },
+    "extraEnvFrom": {
+      "type": "array"
+    },
     "podDisruptionBudget": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" },
-        "minAvailable": { "type": ["integer", "string", "null"] },
-        "maxUnavailable": { "type": ["integer", "string", "null"] }
+        "enabled": {
+          "type": "boolean"
+        },
+        "minAvailable": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        },
+        "maxUnavailable": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "networkPolicy": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" },
-        "allowDNS": { "type": "boolean" },
-        "egress": { "type": "array" }
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowDNS": {
+          "type": "boolean"
+        },
+        "egress": {
+          "type": "array"
+        },
+        "restrictEgress": {
+          "type": "boolean"
+        }
       }
     },
     "config": {
       "type": "object",
       "description": "Freeform, deep-merged onto config/config.yaml in the image. Mirrors that file's structure so new sections can be added without chart changes.",
       "additionalProperties": true,
-      "required": ["database"],
+      "required": [
+        "database"
+      ],
       "properties": {
         "database": {
           "type": "object",
-          "required": ["host"],
+          "required": [
+            "host"
+          ],
           "properties": {
             "host": {
               "type": "string",
               "minLength": 1,
               "description": "PostgreSQL host. No usable default for an external database -- must be set."
             },
-            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-            "name": { "type": "string", "minLength": 1 },
-            "user": { "type": "string", "minLength": 1 }
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "user": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       }
     },
-    "configOverridePath": { "type": "string", "minLength": 1 },
+    "configOverridePath": {
+      "type": "string",
+      "minLength": 1
+    },
     "secret": {
       "type": "object",
       "properties": {
-        "create": { "type": "boolean" },
-        "dbPassword": { "type": "string" },
-        "encryptionKey": {
-          "type": "string",
-          "pattern": "^([0-9a-fA-F]{64})?$",
-          "description": "AES-256-GCM key, 64 hex chars, or empty to disable at-rest encryption."
+        "create": {
+          "type": "boolean"
+        },
+        "dbPassword": {
+          "type": "string"
         }
       }
     },
-    "existingSecret": { "type": "string" },
+    "existingSecret": {
+      "type": "string"
+    },
     "existingSecretKeys": {
       "type": "object",
-      "required": ["dbPassword", "encryptionKey"],
+      "required": [
+        "dbPassword"
+      ],
       "properties": {
-        "dbPassword": { "type": "string", "minLength": 1 },
-        "encryptionKey": { "type": "string", "minLength": 1 }
+        "dbPassword": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "keeper": {
+      "type": "object",
+      "required": [
+        "host",
+        "port",
+        "audience",
+        "podLabels",
+        "recipientPort"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "audience": {
+          "type": "string",
+          "minLength": 1
+        },
+        "podLabels": {
+          "type": "object",
+          "minProperties": 1
+        },
+        "recipientPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      }
+    },
+    "databaseTls": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "caSecret"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "caSecret": {
+          "type": "object",
+          "required": [
+            "name",
+            "key"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
       }
     }
   }

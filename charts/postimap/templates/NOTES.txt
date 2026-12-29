@@ -16,7 +16,11 @@ existingSecretKeys.
 {{- end }}
 {{- end }}
 
-PostIMAP syncs nothing until at least one row exists in its `accounts`
-table. Insert one from any client connected to the same PostgreSQL
-database this release points at (see the chart README for the columns).
-Until then, /readyz reports 503 -- expected, not a deployment problem.
+PostIMAP gets the keys of the accounts it syncs from the keeper at
+{{ .Values.keeper.host }}:{{ .Values.keeper.port }}, in this namespace. The keeper has to know
+this pod's shape: name the ConfigMap {{ include "postimap.fullname" . }}-shape there
+(`keeper.syncShape` of the mail-verdict chart).
+
+It is ready as soon as the database answers, whether or not there are accounts
+and whether or not anybody is unlocked. An account whose keys are not there is
+`locked`: it waits and nothing is lost.
