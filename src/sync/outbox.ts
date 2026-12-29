@@ -8,10 +8,10 @@ import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ImapClient } from "../imap/pool.js";
-import { type AccountSeal, type SealOf, stoppedByLock } from "../keys/account-seal.js";
+import { type AccountSeal, LockedError, type SealOf, stoppedByLock } from "../keys/account-seal.js";
 import { parseHeaders } from "../protocol/mime-parser.js";
 import { smtpTransportOptions, transmit } from "../smtp.js";
-import { type Failure, failureOf, OperationError } from "../util/failure.js";
+import { type Failure, failureOf, type LibraryError, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay, inAMoment, retryWithBackoff } from "../util/retry.js";
 import type { AccountConnection } from "./account-sync.js";
@@ -39,6 +39,8 @@ interface Draft {
   /** IMAP flags and keywords of an `append`. */
   flags?: string[] | null;
 }
+
+type Notice = ReturnType<OutboxProcessor["notice"]>;
 
 /** What `outbox_attachments.meta` holds. */
 interface AttachmentMeta {
@@ -503,7 +505,7 @@ export class OutboxProcessor {
         throw sent.err;
       }
       justSent = true;
-      await this.recordAccepted(entry);
+      await this.recordAccepted(entry, this.refusedNotice(seal, entry, draft, sent.refused));
     }
 
     const client = this.getImapClient(entry.account_id);
@@ -642,13 +644,23 @@ export class OutboxProcessor {
    * The server took the message. This is the one write that must not be lost, so a database
    * that is failing over is asked again for a while; it needs no key.
    */
-  private async recordAccepted(entry: OutboxRow): Promise<void> {
+  private async recordAccepted(entry: OutboxRow, refused: Notice | null = null): Promise<void> {
     const sentAt = new Date();
     await retryWithBackoff(
       () =>
-        withSyncWriter(this.db, (trx) =>
-          trx.updateTable("outbox").set({ sent_at: sentAt }).where("id", "=", entry.id).execute(),
-        ),
+        withSyncWriter(this.db, async (trx) => {
+          await trx
+            .updateTable("outbox")
+            .set({ sent_at: sentAt })
+            .where("id", "=", entry.id)
+            .execute();
+          if (refused) {
+            await trx
+              .insertInto("sync_notifications")
+              .values({ ...refused, action: "recipients" })
+              .execute();
+          }
+        }),
       { maxRetries: 20, baseDelay: 500, maxDelay: 15_000, jitter: false },
     );
     entry.sent_at = sentAt;
@@ -838,6 +850,28 @@ export class OutboxProcessor {
       // out, or neither happened and the entry is retried.
       await this.supersede(trx, entry);
     });
+  }
+
+  /**
+   * What to tell the person when the server took the message and refused some of its
+   * recipients: they are not going to get it, and the row alone says `sent`.
+   */
+  private refusedNotice(
+    seal: AccountSeal,
+    entry: OutboxRow,
+    draft: Draft,
+    refused: LibraryError[],
+  ): Notice | null {
+    if (refused.length === 0) return null;
+    const to = refused.flatMap((err) => err.recipient ?? []);
+    const text = refused.map((err) => failureOf(err).text).join("\n");
+    try {
+      return this.notice(seal, entry, { ...draft, to }, { text, errorClass: "server_refused" });
+    } catch (err) {
+      if (!(err instanceof LockedError)) throw err;
+      log.error({ entryId: entry.id }, "Locked before refused recipients could be reported");
+      return null;
+    }
   }
 
   /** What a notification about this entry says, sealed. */

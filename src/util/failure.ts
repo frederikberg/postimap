@@ -33,6 +33,8 @@ export interface LibraryError {
   /** nodemailer: the server's SMTP reply. */
   response?: string;
   responseCode?: number;
+  /** nodemailer: whom a refused RCPT TO named. */
+  recipient?: string;
 }
 
 /** The name or the route to the host failed: nothing answered at that address. */
