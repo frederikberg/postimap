@@ -200,8 +200,12 @@ export class InboundSync {
 
         // 7. Update changed flags
         if (changes.flagChanged.length > 0) {
-          await updateFlags(this.db, this.seal, folderId, changes.flagChanged);
-          result.updatedFlags = changes.flagChanged.length;
+          result.updatedFlags = await updateFlags(
+            this.db,
+            this.seal,
+            folderId,
+            changes.flagChanged,
+          );
         }
 
         // 8. Mark removed messages as expunged

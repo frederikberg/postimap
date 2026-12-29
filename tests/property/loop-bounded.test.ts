@@ -55,7 +55,7 @@ describe("Property: loop bounded", () => {
       sealOf(ctx.accountId),
       testCapabilities,
     );
-    await inbound.fullSync(ctx.folderId, "INBOX");
+    await inbound.fullSync(ctx.folderId, "INBOX", true);
 
     await ctx.pgSql.unsafe(`SET search_path TO "${ctx.schema}", public`);
     const msgRows = await ctx.pgSql`

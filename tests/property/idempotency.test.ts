@@ -75,7 +75,7 @@ describe("Property: idempotency", () => {
               sealOf(ctx.accountId),
               testCapabilities,
             );
-            const firstResult = await inbound.fullSync(ctx.folderId, "INBOX");
+            const firstResult = await inbound.fullSync(ctx.folderId, "INBOX", true);
             expect(firstResult.errors).toEqual([]);
             expect(firstResult.newMessages).toBe(msgCount);
 

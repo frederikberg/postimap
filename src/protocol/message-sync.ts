@@ -426,23 +426,24 @@ function extractEnvelopeAddrs(
 /**
  * Update flags for messages that changed on the IMAP server.
  * Runs as a single sync-writer transaction so the outbound-enqueue triggers skip these
- * writes (they originate on IMAP, not from the app).
+ * writes (they originate on IMAP, not from the app). Returns how many rows changed.
  */
 export async function updateFlags(
   db: Kysely<Database>,
   seal: AccountSeal,
   folderId: string,
   flagChanges: FlagChange[],
-): Promise<void> {
-  if (flagChanges.length === 0) return;
+): Promise<number> {
+  if (flagChanges.length === 0) return 0;
 
-  await withSyncWriter(db, async (trx) => {
+  return withSyncWriter(db, async (trx) => {
+    let changed = 0;
     for (const change of flagChanges) {
       const marks = markColumns(change.flags);
       const { keywords, hashes } = sealKeywords(seal, change.flags);
       const modseq = change.modseq ? String(change.modseq) : undefined;
 
-      await trx
+      const { numUpdatedRows } = await trx
         .updateTable("messages")
         .set({
           ...marks,
@@ -469,8 +470,10 @@ export async function updateFlags(
             ...(modseq !== undefined ? [eb("modseq", "is distinct from", modseq)] : []),
           ]),
         )
-        .execute();
+        .executeTakeFirst();
+      changed += Number(numUpdatedRows);
     }
+    return changed;
   });
 }
 

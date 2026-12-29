@@ -39,7 +39,7 @@ describe("Property: convergence", () => {
       sealOf(ctx.accountId),
       testCapabilities,
     );
-    const initialResult = await inbound.fullSync(ctx.folderId, "INBOX");
+    const initialResult = await inbound.fullSync(ctx.folderId, "INBOX", true);
     expect(initialResult.errors).toEqual([]);
     expect(initialResult.newMessages).toBe(1);
 
