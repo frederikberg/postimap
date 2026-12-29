@@ -167,7 +167,10 @@ The consumer may delete rows.
   the current `seal` row and inserts a new one. From then on both services seal new values
   with the new key and open old ones with the key they name. PostIMAP re-seals what its
   tables hold under the retired key and then sets `resealed_at`. The consumer deletes the
-  retired row once it holds no value of that key either; before that the delete fails.
+  retired row once it holds no value of that key either. The delete fails before
+  `resealed_at` is set, and also after it while any value in PostIMAP's tables still names
+  the key: a write under the old key that came late is found by it, moved within ten
+  minutes, and the delete succeeds then.
 - **A row during such a change** holds some values naming the old key id and some naming
   the new one. Both open. Its hashes and digests do not change: the lookup secret is never
   replaced, since a hash names no key and every stored hash would have to be rewritten at
@@ -184,6 +187,10 @@ error nor a retry:
   `state_error` and the retry backoff are untouched.
 - Its rows in `sync_queue`, `outbox` and `dav_sync_queue` are not claimed. They stay
   `pending` with no attempt spent, however long it takes.
+- A keeper that cannot be reached looks the same: without keys nothing can be written about
+  the account, not even an error text. Keys PostIMAP holds stay in use while the keeper is
+  away; they are fetched again whenever the holder's `generation` or `key_id`, or the
+  account's set of keys, changes, and dropped when that is refused.
 - When the keys arrive the state moves on by itself, the queues drain, and mail that
   arrived in the meantime is mirrored as new mail, with journal lines.
 
@@ -249,7 +256,7 @@ The consumer may delete rows.
   an account that never once connected from one that worked before.
 - `state_error_class` (and every other `*_error_class`) is one of `sign_in_refused`,
   `host_unreachable`, `tls_failed`, `timeout`, `server_refused`, `not_found`, `conflict`,
-  `too_large`, `internal`. The text beside it is sealed.
+  `too_large`, `unconfirmed`, `internal`. The text beside it is sealed.
 - Inserting a row adds an account; its `account_keys` rows go into the same transaction.
 - `DELETE FROM accounts WHERE id = $1` removes the mirror with everything under it,
   its keys and its journal lines. Nothing is removed from the mail server.
@@ -347,9 +354,19 @@ The consumer may delete rows.
 - A consumer may update the marks, `keywords`, `folder_id` with `imap_uid` (a move) and
   `expunged_at` (a delete). There is no insert: a message exists because the server holds
   it; [`outbox`](#outbox) creates one.
-- **`id` is not durable.** A UIDVALIDITY change, or a folder renamed on a server without
+- **`id` is not durable.** A UIDVALIDITY change (the server renumbered the folder), or a folder renamed on a server without
   `OBJECTID`, replaces a folder's rows under new ids. `(account_id, msg_key)` is what a
   consumer stores its own state against.
+
+### `folder_replays`
+
+| column | form | consumer | holds |
+|---|---|---|---|
+| `folder_id` | readable | none | Which folder is being copied again. |
+| `msg_key` | hash | none | Of the message, `message.msg_key`. Shows only which messages the folder held, so that mail copied once more is told from new mail. Cleared when the copy is complete. |
+
+Internal: no grants. What sets `replay` on a [journal](#the-journal) line, across a restart or
+a lock in the middle of the copy.
 
 ### `attachments`
 
@@ -474,6 +491,13 @@ know what changed reads the journal.
 - `status` goes `pending`, `processing`, then `sent`, `failed` (retried with backoff) or
   `dead`. `sent` means done for every kind. A row is not attempted while its account has
   no working connection or is locked.
+- **A `send` never goes out twice.** `sent_message_id` and `sent_msg_key` are written just
+  before the mail server is given the end of the message, `sent_at` when the server has
+  accepted it. A row that has the first and lacks the second, after a restart or a broken
+  connection in that moment, may have been sent: PostIMAP looks for the message in the Sent
+  folder and, not finding it, ends the row as `dead` with the class `unconfirmed` and does
+  not send it again. The notification carries the draft's subject and recipients; a person
+  decides whether to send once more, as a new row.
 - `sent_msg_key` is the `msg_key` the message has in `messages` once it syncs back.
 - `replaces_message_id` names a message this row supersedes; it is removed after the
   replacement is on the server.
@@ -519,8 +543,11 @@ The consumer may delete rows.
 A test of credentials before an account exists. The consumer makes a one-off seal key,
 stores it wrapped in the row, and seals `request` with it:
 `{"imap": {"host", "port", "user", "password"} | null, "smtp": {...} | null, "dav": {"url", "username", "password"} | null}`.
-PostIMAP removes `request` when it starts the test and writes a result per part (`ok` or
-`failed`) with a sealed error and its class. The channel `postimap_probes` carries
+PostIMAP removes `request` when it starts the test and writes a result per part: `ok`, or
+`failed` with a sealed error and its class. From the start of a test until its result, and
+for good when PostIMAP was restarted in between, a part reads `interrupted`, without an
+error. While the person is locked the row stays `pending`; it is deleted unrun once it is
+older than `probe.retention_seconds`. The channel `postimap_probes` carries
 `{"v": 2, "id", "status"}` on insert and when the row is `done`.
 
 ## The journal
@@ -572,8 +599,11 @@ transaction that makes the change, and sends the same line as JSON on the channe
   its rows write no lines; one `sync_complete` line follows. Deleting a folder expunges
   its messages without a line each.
 - **`replay`** is true on lines about mail PostIMAP mirrors again after the server
-  renumbered a folder. Such mail is not new: a consumer indexes it and does not announce
-  it or act on it again.
+  renumbered a folder, and on the lines removing its earlier rows. Such mail is not new: a
+  consumer indexes it and does not announce it or act on it again. Mail that arrived in the
+  meantime has `replay` false.
+- Writes queued for a folder the server renumbered are given up on, each with its
+  notification (class `conflict`): the number they name may be another message's now.
 - **Deleting an account** removes its lines and leaves one `account`/`delete` line.
 
 ### Reading it

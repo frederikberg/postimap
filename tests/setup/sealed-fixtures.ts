@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type postgres from "postgres";
+import { SEALED_PAYLOADS } from "../../src/db/sealed-tables.js";
+import { type SealKey, seal, sealKeyFromSecrets } from "../../src/seal/codec.js";
 import type { AccountConnection } from "../../src/sync/account-sync.js";
-import { insertKeyHolder, makeAccountKeys, sealOf } from "./test-keys.js";
+import { insertKeyHolder, makeAccountKeys, sealOf, testKeys } from "./test-keys.js";
 
 type Sql = postgres.Sql | postgres.TransactionSql;
 type Row = Record<string, unknown>;
@@ -303,6 +305,30 @@ export async function openRows(
   return [...(await query)].map((row) => OPENERS[table](row));
 }
 
+/** A queue entry's payload with the values it carries in hex opened. */
+export function openPayload(
+  queue: keyof typeof SEALED_PAYLOADS,
+  accountId: string,
+  entry: { action: string; payload: Row },
+): Row {
+  const domains = SEALED_PAYLOADS[queue](entry.action);
+  return Object.fromEntries(
+    Object.entries(entry.payload).map(([name, value]) => [
+      name,
+      name in domains ? sealOf(accountId).openHex(domains[name], value) : value,
+    ]),
+  );
+}
+
+/** The columns a consumer writes to change an object's content. */
+export function objectContent(accountId: string, data: string): Row {
+  const seal = sealOf(accountId);
+  return {
+    data: seal.sealText("dav_object.data", data),
+    data_digest: seal.digest("dav_object.data", data),
+  };
+}
+
 /** The ids of an account's messages with this subject, for `id = ANY(...)`. */
 export async function withSubject(sql: Sql, accountId: string, subject: string): Promise<string[]> {
   const rows = await openRows(
@@ -322,7 +348,7 @@ async function together(
   sql: Sql,
   fn: (tx: postgres.TransactionSql) => Promise<unknown>,
 ): Promise<void> {
-  if ("begin" in sql) await sql.begin(fn);
+  if ("begin" in sql) await (sql as postgres.Sql).begin(fn);
   else await fn(sql);
 }
 
@@ -386,6 +412,21 @@ export async function insertDavAccount(
     await insertKeys(tx);
   });
   return id;
+}
+
+/** A sign-in test as a consumer inserts it: the request sealed with a key made for it alone. */
+export function sealProbe(holderId: string, request: object): { row: Row; key: SealKey } {
+  const { secret, wrapped } = testKeys.wrap();
+  const keyId = randomBytes(8);
+  const key = sealKeyFromSecrets(keyId, secret, secret);
+  const row = {
+    key_holder_id: holderId,
+    key_id: keyId,
+    wrap_id: randomUUID(),
+    wrapped,
+    request: seal(key, Buffer.from(JSON.stringify(request)), "probe.request"),
+  };
+  return { row, key };
 }
 
 export interface MailFixture {

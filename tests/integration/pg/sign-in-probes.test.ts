@@ -1,11 +1,10 @@
-import { randomBytes, randomUUID } from "node:crypto";
 import * as net from "node:net";
 import type { Kysely } from "kysely";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Database } from "../../../src/db/schema.js";
 import { type SignInProbeConfig, SignInProbeProcessor } from "../../../src/probe/processor.js";
-import { open, type SealKey, seal, sealKeyFromSecrets } from "../../../src/seal/codec.js";
+import { open, type SealKey } from "../../../src/seal/codec.js";
 import {
   connectPg,
   createTestDb,
@@ -13,6 +12,7 @@ import {
   dropTestSchema,
   getDatabaseUrl,
 } from "../../setup/pg-helpers.js";
+import { sealProbe } from "../../setup/sealed-fixtures.js";
 import { insertKeyHolder, testKeys } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
@@ -59,18 +59,10 @@ const NOWHERE = { host: "imap.example.com", port: 993, user: "me@example.com", p
 let holderId: string;
 let key: SealKey;
 
-/** What a consumer inserts: the request sealed with a key made for this one test. */
 function probeRow(request: object) {
-  const { secret, wrapped } = testKeys.wrap();
-  const keyId = randomBytes(8);
-  key = sealKeyFromSecrets(keyId, secret, secret);
-  return {
-    key_holder_id: holderId,
-    key_id: keyId,
-    wrap_id: randomUUID(),
-    wrapped,
-    request: seal(key, Buffer.from(JSON.stringify(request)), "probe.request"),
-  };
+  const probe = sealProbe(holderId, request);
+  key = probe.key;
+  return probe.row;
 }
 
 /** Runs `fn` as postimap_app and commits, the way a consumer's own transaction would. */

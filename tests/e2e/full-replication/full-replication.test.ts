@@ -339,7 +339,7 @@ describe("E2E: full replication", () => {
     const seen: string[] = [];
     const subscription = await ctx.pgSql.listen("postimap_events", (payload) => {
       const event = JSON.parse(payload);
-      if (event.type !== "folder" || event.folder_id !== folderId) return;
+      if (event.type !== "folder" || event.container_id !== folderId) return;
       if (event.op === "sync_complete") seen.push("sync_complete");
       else if (event.changed?.includes("backfill_total")) seen.push("backfill_total");
     });

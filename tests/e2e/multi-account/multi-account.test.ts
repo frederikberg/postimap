@@ -21,7 +21,7 @@ import {
 } from "../../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../../setup/mailserver-admin.js";
 import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
-import { sealOf } from "../../setup/test-keys.js";
+import { openVault, sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
 
@@ -31,7 +31,7 @@ let db: Kysely<Database>;
 const createdEmails: string[] = [];
 
 /** Inserts a bare-bones account row into the shared test schema. */
-async function insertAccount(email: string, password: string, state = "active"): Promise<string> {
+async function addAccount(email: string, password: string, state = "active"): Promise<string> {
   const accountId = randomUUID();
   await insertAccount(pgSql, {
     id: accountId,
@@ -59,6 +59,9 @@ const orchestratorConfig = {
   SENT_COPY_WAIT_SECONDS: 0,
   MAX_RETRY_ATTEMPTS: 3,
   IMAP_TLS_REJECT_UNAUTHORIZED: false,
+  OUTBOUND_BATCH_SIZE: 500,
+  SMTP_TLS_REJECT_UNAUTHORIZED: false,
+  FULL_TIER_MAX_SKIP_SECONDS: 0,
   IDLE_FOLDERS: ["INBOX"],
   RETENTION: {
     purgeExpungedAfterDays: 30,
@@ -92,9 +95,15 @@ describe("E2E: multi-account", () => {
     const existingEmail = `e2e-add-exist-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
     const newEmail = `e2e-add-new-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
     createdEmails.push(existingEmail, newEmail);
-    const existingAccountId = await insertAccount(existingEmail, env.MAIL_PASSWORD, "created");
+    const existingAccountId = await addAccount(existingEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
+    const orchestrator = new Orchestrator(
+      db,
+      orchestratorConfig,
+      getDatabaseUrl(schema),
+      await openVault(db),
+      vault,
+    );
     try {
       await orchestrator.start();
 
@@ -110,7 +119,7 @@ describe("E2E: multi-account", () => {
       expect(orchestrator.getStatus().accounts).toHaveLength(1);
 
       // INSERT new account into PG (trigger fires postimap_events NOTIFY, type=account, automatically)
-      const newAccountId = await insertAccount(newEmail, env.MAIL_PASSWORD, "created");
+      const newAccountId = await addAccount(newEmail, env.MAIL_PASSWORD, "created");
 
       await waitFor(
         () =>
@@ -129,9 +138,15 @@ describe("E2E: multi-account", () => {
   test("UPDATE is_active=false stops sync and disconnects IMAP", async () => {
     const testEmail = `e2e-disable-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
     createdEmails.push(testEmail);
-    const accountId = await insertAccount(testEmail, env.MAIL_PASSWORD, "created");
+    const accountId = await addAccount(testEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
+    const orchestrator = new Orchestrator(
+      db,
+      orchestratorConfig,
+      getDatabaseUrl(schema),
+      await openVault(db),
+      vault,
+    );
     try {
       await orchestrator.start();
 
@@ -163,9 +178,20 @@ describe("E2E: multi-account", () => {
   test("a rewritten password reaches a running account without toggling is_active", async () => {
     const email = `e2e-newpass-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
     createdEmails.push(email);
-    const accountId = await insertAccount(email, env.MAIL_PASSWORD);
+    const accountId = await addAccount(email, env.MAIL_PASSWORD);
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
+    const orchestrator = new Orchestrator(
+      db,
+      orchestratorConfig,
+      getDatabaseUrl(schema),
+      await openVault(db),
+      vault,
+    );
+    const connectionWith = (password: string) =>
+      sealOf(accountId).sealJson("account.connection", {
+        imap: { host: env.IMAP_HOST, port: env.IMAP_PORT, user: email, password },
+        smtp: null,
+      });
     try {
       await orchestrator.start();
       const stateOf = () =>
@@ -176,15 +202,13 @@ describe("E2E: multi-account", () => {
       // password is now one the server refuses: nothing else rereads the row until the
       // next periodic sync, minutes away.
       await pgSql`
-        UPDATE accounts SET imap_password = ${encryptPassword("refused-by-the-server")}
-        WHERE id = ${accountId}
+        UPDATE accounts SET connection = ${connectionWith("refused-by-the-server")} WHERE id = ${accountId}
       `;
       await waitFor(() => stateOf() === "error", { timeout: 15_000, interval: 250 });
 
       // And back: the retry rereads the row on its own backoff, the restart does not wait.
       await pgSql`
-        UPDATE accounts SET imap_password = ${encryptPassword(env.MAIL_PASSWORD)}
-        WHERE id = ${accountId}
+        UPDATE accounts SET connection = ${connectionWith(env.MAIL_PASSWORD)} WHERE id = ${accountId}
       `;
       await waitFor(() => stateOf() === "active", { timeout: 15_000, interval: 250 });
     } finally {
@@ -196,14 +220,14 @@ describe("E2E: multi-account", () => {
     const suffix = randomUUID().slice(0, 8);
     const validEmail = `e2e-eriso-valid-${suffix}@${env.TEST_DOMAIN}`;
     createdEmails.push(validEmail);
-    const validAccountId = await insertAccount(validEmail, env.MAIL_PASSWORD);
+    const validAccountId = await addAccount(validEmail, env.MAIL_PASSWORD);
     const validFolderId = await insertFolder(validAccountId);
 
     // A PG account row with the wrong password: the mail server has no concept of
     // "unknown account" (any username authenticates against the shared password), so
     // a wrong password is what makes IMAP auth genuinely fail here.
     const invalidEmail = `e2e-eriso-invalid-${suffix}@${env.TEST_DOMAIN}`;
-    await insertAccount(invalidEmail, "wrong-password-no-account");
+    await addAccount(invalidEmail, "wrong-password-no-account");
 
     const validImapClient = new ImapClient({
       host: env.IMAP_HOST,
@@ -283,7 +307,7 @@ describe("E2E: multi-account", () => {
     for (let i = 0; i < NUM_ACCOUNTS; i++) {
       const email = `e2e-iso-${suffix}-${i}@${env.TEST_DOMAIN}`;
       createdEmails.push(email);
-      const accountId = await insertAccount(email, env.MAIL_PASSWORD);
+      const accountId = await addAccount(email, env.MAIL_PASSWORD);
       const folderId = await insertFolder(accountId);
 
       const imapClient = new ImapClient({

@@ -7,7 +7,6 @@ import { simplePlainEmail } from "../../factories/mime.js";
 import {
   connectImap,
   type E2EContext,
-  getDatabaseUrl,
   setupE2EContext,
   teardownE2EContext,
   waitFor,

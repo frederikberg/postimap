@@ -13,6 +13,6 @@ COPY --from=builder /app/config ./config
 RUN npm ci --omit=dev
 USER node
 EXPOSE 8090
-HEALTHCHECK --interval=30s --timeout=5s \
-  CMD wget -q --spider http://localhost:8090/healthz || exit 1
-CMD ["node", "dist/index.js"]
+# No HEALTHCHECK: it would run a process in this container, which the service reports as a
+# stranger. Ask GET /healthz and /readyz from outside.
+CMD ["node", "--disable-sigusr1", "--disable-warning=ExperimentalWarning", "dist/index.js"]

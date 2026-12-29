@@ -197,7 +197,7 @@ describe("E2E: outbox send on a server that files its own Sent copy", () => {
     `;
     try {
       const outboxId = randomUUID();
-      await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "Filed by the server itself." }))}`;
+      await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "Filed by the server itself." }))}`;
 
       expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
 
@@ -239,7 +239,7 @@ describe("E2E: outbox send on a server that files its own Sent copy", () => {
     }
 
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "Already filed.", sent_message_id: messageId }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "Already filed.", sent_message_id: messageId }))}`;
 
     expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
 
@@ -255,7 +255,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     const sentBefore = await folderMessageCount("Sent");
 
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "Hello from the outbox e2e test." }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "Hello from the outbox e2e test." }))}`;
 
     const processed = await makeProcessor().drain(ctx.accountId);
     expect(processed).toBe(1);
@@ -300,7 +300,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     const draftsBefore = await folderMessageCount("Drafts");
 
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "draft", to_addrs: '["recipient@test.local"]', subject, body_text: "Draft body, never sent." }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "draft", to_addrs: ["recipient@test.local"], subject, body_text: "Draft body, never sent." }))}`;
 
     const processed = await makeProcessor().drain(ctx.accountId);
     expect(processed).toBe(1);
@@ -330,7 +330,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
       testCapabilities,
     );
 
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: '["recipient@test.local"]', subject: firstSubject, body_text: "First version." }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: ["recipient@test.local"], subject: firstSubject, body_text: "First version." }))}`;
     expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
     await inbound.syncFolder(draftsFolderId, "Drafts");
 
@@ -339,7 +339,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     expect(original).toHaveLength(1);
 
     // The edit: a new draft naming the one it supersedes.
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: '["recipient@test.local"]', subject: secondSubject, body_text: "Second version.", replaces_message_id: original[0].id }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: ["recipient@test.local"], subject: secondSubject, body_text: "Second version.", replaces_message_id: original[0].id }))}`;
     expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
 
     // Appended first, so the replacement exists before anything is removed.
@@ -384,7 +384,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     // A message of the first account's own, created here rather than borrowed from an
     // earlier test, so this test states its own preconditions.
     const victimSubject = `Outbox bystander ${randomUUID().slice(0, 8)}`;
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: '["recipient@test.local"]', subject: victimSubject, body_text: "Bystander." }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: ["recipient@test.local"], subject: victimSubject, body_text: "Bystander." }))}`;
     expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
     const draftsFolder =
       await ctx.pgSql`SELECT id FROM folders WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "Drafts")}`;
@@ -403,7 +403,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
 
     const subject = `Outbox cross-account ${randomUUID().slice(0, 8)}`;
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: otherAccount, kind: "draft", to_addrs: '["recipient@test.local"]', subject, body_text: "x", replaces_message_id: victim[0].id }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: otherAccount, kind: "draft", to_addrs: ["recipient@test.local"], subject, body_text: "x", replaces_message_id: victim[0].id }))}`;
     expect(await makeProcessor().drain(otherAccount)).toBe(1);
 
     const completed = await ctx.pgSql`SELECT status FROM outbox WHERE id = ${outboxId}`;
@@ -418,7 +418,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
   test("attachments round-trip through the composed MIME message", async () => {
     const subject = `Outbox attachment ${randomUUID().slice(0, 8)}`;
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "See attached." }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "See attached." }))}`;
     await ctx.pgSql`
       INSERT INTO outbox_attachments (outbox_id, filename, content_type, data)
       VALUES (${outboxId}, 'note.txt', 'text/plain', ${Buffer.from("attachment contents")})
@@ -436,7 +436,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     const subject = `Outbox inline image ${randomUUID().slice(0, 8)}`;
     const outboxId = randomUUID();
     const cid = `logo-${randomUUID().slice(0, 8)}@postimap.test`;
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_html: `<p>See the logo below.</p><img src="cid:${cid}">` }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_html: `<p>See the logo below.</p><img src="cid:${cid}">` }))}`;
     await ctx.pgSql`
       INSERT INTO outbox_attachments (outbox_id, filename, content_type, data, content_id)
       VALUES (${outboxId}, 'logo.png', 'image/png', ${Buffer.from([0x89, 0x50, 0x4e, 0x47])}, ${cid})
@@ -457,7 +457,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
 
   test("a send with one unreadable recipient reaches nobody instead of only the others", async () => {
     const outboxId = randomUUID();
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: '["recipient@test.local", "other@typo@test.local"]', subject: "Half addressed", body_text: "Body", max_attempts: 1 }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { id: outboxId, account_id: ctx.accountId, kind: "send", to_addrs: ["recipient@test.local", "other@typo@test.local"], subject: "Half addressed", body_text: "Body", max_attempts: 1 }))}`;
 
     await makeProcessor().drain(ctx.accountId);
 
@@ -471,7 +471,7 @@ describe("E2E: outbox send (PG -> SMTP + Sent APPEND)", () => {
     const noSmtpCtx = await setupE2EContext({ emailPrefix: "e2e-outbox-nosmtp" });
     try {
       const outboxId = randomUUID();
-      await noSmtpCtx.pgSql`INSERT INTO outbox ${noSmtpCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: noSmtpCtx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject: "No SMTP configured", body_text: "This account has no smtp_host.", max_attempts: 1 }))}`;
+      await noSmtpCtx.pgSql`INSERT INTO outbox ${noSmtpCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: noSmtpCtx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject: "No SMTP configured", body_text: "This account has no smtp_host.", max_attempts: 1 }))}`;
 
       const processor = new OutboxProcessor(
         noSmtpCtx.db,
@@ -506,7 +506,7 @@ describe("E2E: outbox send whose Sent folder is missing", () => {
     try {
       const subject = `Outbox no-sent-folder ${randomUUID().slice(0, 8)}`;
       const outboxId = randomUUID();
-      await noSentCtx.pgSql`INSERT INTO outbox ${noSentCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: noSentCtx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "This account has SMTP but no Sent folder." }))}`;
+      await noSentCtx.pgSql`INSERT INTO outbox ${noSentCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: noSentCtx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "This account has SMTP but no Sent folder." }))}`;
 
       const processor = new OutboxProcessor(
         noSentCtx.db,
@@ -553,7 +553,7 @@ describe("E2E: outbox send whose Sent folder is missing", () => {
       // Stands in for what a first attempt's checkpoint leaves behind: SMTP already ran
       // (sent_message_id set) and the row is now retrying, e.g. after an earlier APPEND
       // failure -- and still no Sent folder exists.
-      await raceCtx.pgSql`INSERT INTO outbox ${raceCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: raceCtx.accountId, kind: "send", to_addrs: '["recipient@test.local"]', subject, body_text: "Already left over SMTP on an earlier attempt.", sent_message_id: priorMessageId, status: "failed", attempts: 1 }))}`;
+      await raceCtx.pgSql`INSERT INTO outbox ${raceCtx.pgSql(sealRow("outbox", { id: outboxId, account_id: raceCtx.accountId, kind: "send", to_addrs: ["recipient@test.local"], subject, body_text: "Already left over SMTP on an earlier attempt.", sent_message_id: priorMessageId, status: "failed", attempts: 1 }))}`;
 
       const processor = new OutboxProcessor(
         raceCtx.db,
@@ -619,7 +619,7 @@ describe("E2E: replaces_message_id is restricted to drafts", () => {
     expect(victim).toHaveLength(1);
 
     const draftSubject = `Outbox draft naming a victim ${randomUUID().slice(0, 8)}`;
-    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: '["recipient@test.local"]', subject: draftSubject, body_text: "x", replaces_message_id: victim[0].id }))}`;
+    await ctx.pgSql`INSERT INTO outbox ${ctx.pgSql(sealRow("outbox", { account_id: ctx.accountId, kind: "draft", to_addrs: ["recipient@test.local"], subject: draftSubject, body_text: "x", replaces_message_id: victim[0].id }))}`;
     expect(await makeProcessor().drain(ctx.accountId)).toBe(1);
 
     const draftRow = await ctx.pgSql`SELECT status FROM outbox WHERE subject = ${draftSubject}`;

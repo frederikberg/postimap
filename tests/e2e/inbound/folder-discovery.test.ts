@@ -6,7 +6,6 @@ import { simplePlainEmail } from "../../factories/mime.js";
 import {
   connectImap,
   type E2EContext,
-  getDatabaseUrl,
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
@@ -54,6 +53,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         SYNC_INTERVAL_SECONDS: 1,
         IDLE_RESTART_SECONDS: 300,
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
+        FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: [],
       },
       ctx.vault,
@@ -89,7 +89,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         async () => {
           const rows = await ctx.pgSql<{ id: string; initial_sync_done: boolean }[]>`
             SELECT id, initial_sync_done FROM folders
-            WHERE account_id = ${ctx.accountId} AND imap_name = 'Later' AND deleted_at IS NULL
+            WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "Later")} AND deleted_at IS NULL
           `;
           // initial_sync_done is what separates a discovered folder from a synced one:
           // the row appearing first and the backfill landing later is a real interleaving.
@@ -128,6 +128,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         SYNC_INTERVAL_SECONDS: 1,
         IDLE_RESTART_SECONDS: 300,
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
+        FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: [],
       },
       ctx.vault,

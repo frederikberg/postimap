@@ -5,7 +5,6 @@ import type { OutboxProcessor } from "../../../src/sync/outbox.js";
 import {
   connectImap,
   type E2EContext,
-  getDatabaseUrl,
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
