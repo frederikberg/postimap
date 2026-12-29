@@ -26,6 +26,7 @@
     "test:integration:imap": "vitest run --project imap-integration",
     "test:integration:dav": "vitest run --project dav-integration",
     "test:e2e": "vitest run --project e2e",
+    "test:keeper": "vitest run --config vitest.keeper.config.ts",
     "test:chaos": "vitest run --project chaos",
     "test:property": "vitest run --project property",
     "test:ci": "vitest run --reporter=junit --outputFile=test-results.xml",
