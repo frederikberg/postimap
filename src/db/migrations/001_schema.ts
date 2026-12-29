@@ -161,7 +161,9 @@ const TABLES = [
       id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       message_id    UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
       filename      sealed,
-      content_type  TEXT,
+      content_type  TEXT CHECK (
+        content_type ~ '^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$'
+      ),
       content_id    sealed,
       is_inline     BOOLEAN NOT NULL DEFAULT false,
       size_bytes    INTEGER,
@@ -315,9 +317,12 @@ const TABLES = [
       href_hash               blind_hash,
       slug                    sealed NOT NULL,
       display_name            sealed,
-      color                   TEXT,
+      color                   TEXT CHECK (color ~ '^#[0-9A-Fa-f]{3,8}$'),
       description             sealed,
-      supported_components    TEXT[],
+      supported_components    TEXT[] CHECK (
+        supported_components <@
+          '{VEVENT,VTODO,VJOURNAL,VFREEBUSY,VAVAILABILITY,VPOLL,VALARM,VTIMEZONE}'
+      ),
       read_only               BOOLEAN NOT NULL DEFAULT false,
       sync_tier               TEXT CHECK (sync_tier IN ('sync', 'ctag', 'full')),
       sync_token              TEXT,

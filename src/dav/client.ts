@@ -197,7 +197,7 @@ export class DavClient {
         supportedReports: extractReportNames(props.supportedReportSet),
         privileges: extractPrivilegeNames(props.currentUserPrivilegeSet),
         supportedComponents: extractComponentNames(props.supportedCalendarComponentSet),
-        color: asString(props.calendarColor),
+        color: hexColor(asString(props.calendarColor)),
       });
     }
     return entries;
@@ -557,9 +557,27 @@ function extractComponentNames(componentSet: unknown): string[] {
   const names: string[] = [];
   for (const entry of list) {
     const name = (entry as { _attributes?: { name?: string } })?._attributes?.name;
-    if (name) names.push(name);
+    if (name && COMPONENTS.has(name.toUpperCase())) names.push(name.toUpperCase());
   }
   return names;
+}
+
+/** What `dav_collections.supported_components` takes: a server's own text is not stored. */
+const COMPONENTS = new Set([
+  "VEVENT",
+  "VTODO",
+  "VJOURNAL",
+  "VFREEBUSY",
+  "VAVAILABILITY",
+  "VPOLL",
+  "VALARM",
+  "VTIMEZONE",
+]);
+
+/** A colour in the form `dav_collections.color` takes; any other text is no colour. */
+function hexColor(text: string | null): string | null {
+  const color = text?.trim() ?? "";
+  return /^#[0-9A-Fa-f]{3,8}$/.test(color) ? color : null;
 }
 
 function toArray<T>(val: T | T[] | undefined): T[] {

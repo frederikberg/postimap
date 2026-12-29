@@ -1,5 +1,5 @@
 import type { ImapFlow } from "imapflow";
-import { type Kysely, sql } from "kysely";
+import { type Kysely, sql, type Transaction } from "kysely";
 import type { Database } from "../db/schema.js";
 import { hashArray, withSyncWriter } from "../db/writer.js";
 import { type AccountSeal, LockedError } from "../keys/account-seal.js";
@@ -175,11 +175,32 @@ function skipOnlyThisMessage(err: unknown): void {
 /** The first words a list shows under the subject. */
 const SNIPPET_LENGTH = 200;
 
-function snippetOf(text: string | null): string {
+/** Lines a mail client or a newsletter puts before what somebody wrote. */
+const NOT_WRITTEN = [
+  /^[_\-=]{3,}$/,
+  // "-----Original Message-----", "---------- Forwarded message ---------"
+  /^[_\-=]{3,}.{0,60}[_\-=]{3,}$/,
+  // The header block of a forwarded or quoted message.
+  /^\*?(?:Von|From|Gesendet|Sent|Date|Datum|An|To|Cc|Kopie|Betreff|Subject|Reply-To|Antwort an)\s*:/i,
+  /view (?:this |it )?(?:email |post |message )?(?:in|on) (?:your |the )?(?:browser|web)/i,
+  /im browser (?:lesen|ansehen|anzeigen|öffnen)/i,
+  /^[(<]?https?:\/\/\S+[)>]?$/i,
+];
+
+/**
+ * The first words somebody wrote. A text of nothing but such lines keeps them: a forwarded
+ * header says more than an empty row.
+ */
+export function snippetOf(text: string | null): string {
   if (!text) return "";
   // Bounded before the white space is folded: a body can be megabytes, and what is cut off
   // here is far behind the part that is kept unless the text is nothing but white space.
-  const folded = text.trimStart().slice(0, 20_000).replace(/\s+/g, " ").trimEnd();
+  const beginning = text.trimStart().slice(0, 20_000);
+  const written = beginning
+    .split(/\r\n|[\r\n]/)
+    .filter((line) => !NOT_WRITTEN.some((pattern) => pattern.test(line.trim().slice(0, 500))))
+    .join(" ");
+  const folded = (written.trim() || beginning).replace(/\s+/g, " ").trim();
   return [...folded.slice(0, SNIPPET_LENGTH * 2)].slice(0, SNIPPET_LENGTH).join("");
 }
 
@@ -427,18 +448,27 @@ function extractEnvelopeAddrs(
  * Update flags for messages that changed on the IMAP server.
  * Runs as a single sync-writer transaction so the outbound-enqueue triggers skip these
  * writes (they originate on IMAP, not from the app). Returns how many rows changed.
+ *
+ * With `yieldToQueued`, a message the app has written to since the server was asked keeps
+ * what the app wrote: the answer is older than that write, which is still on its way to the
+ * server, and the server reports the message again once it has it.
  */
 export async function updateFlags(
   db: Kysely<Database>,
   seal: AccountSeal,
   folderId: string,
   flagChanges: FlagChange[],
+  options: { yieldToQueued?: boolean } = {},
 ): Promise<number> {
   if (flagChanges.length === 0) return 0;
 
   return withSyncWriter(db, async (trx) => {
     let changed = 0;
+    const queued = options.yieldToQueued
+      ? await lockAndFindQueued(trx, folderId, flagChanges)
+      : new Set<number>();
     for (const change of flagChanges) {
+      if (queued.has(change.uid)) continue;
       const marks = markColumns(change.flags);
       const { keywords, hashes } = sealKeywords(seal, change.flags);
       const modseq = change.modseq ? String(change.modseq) : undefined;
@@ -475,6 +505,40 @@ export async function updateFlags(
     }
     return changed;
   });
+}
+
+/**
+ * Which of these messages have an outbound write that is not settled. Their rows are locked
+ * first and the queue is read by a statement of its own: an app write in flight is waited
+ * for and then seen, and a later one waits for this transaction.
+ */
+async function lockAndFindQueued(
+  trx: Kysely<Database>,
+  folderId: string,
+  changes: FlagChange[],
+): Promise<Set<number>> {
+  const uids = changes.map((change) => String(change.uid));
+  const rows = await trx
+    .selectFrom("messages")
+    .select(["id", "imap_uid"])
+    .where("folder_id", "=", folderId)
+    .where("imap_uid", "in", uids)
+    .orderBy("id")
+    .forUpdate()
+    .execute();
+  if (rows.length === 0) return new Set();
+  const unsettled = await trx
+    .selectFrom("sync_queue")
+    .select("message_id")
+    .where(
+      "message_id",
+      "in",
+      rows.map((row) => row.id),
+    )
+    .where("status", "in", ["pending", "processing", "failed"])
+    .execute();
+  const ids = new Set(unsettled.map((entry) => entry.message_id));
+  return new Set(rows.filter((row) => ids.has(row.id)).map((row) => Number(row.imap_uid)));
 }
 
 /**
