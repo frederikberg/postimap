@@ -517,6 +517,11 @@
           "reason": "When the message was removed.",
           "consumer": ["select", "update"]
         },
+        "removed_at": {
+          "form": "readable",
+          "reason": "When the mail server had carried out a removal asked for here.",
+          "consumer": ["select"]
+        },
         "created_at": {
           "form": "readable",
           "reason": "When the row was written.",

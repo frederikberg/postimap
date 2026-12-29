@@ -139,8 +139,13 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     expect(queueRows).toHaveLength(1);
     expect(queueRows[0].action).toBe("delete");
 
+    const removedAt = async () =>
+      (await ctx.pgSql`SELECT removed_at FROM messages WHERE id = ${msgId}`)[0].removed_at;
+    expect(await removedAt()).toBeNull();
+
     await refreshSharedClient();
     await makeProcessor().drain(ctx.accountId);
+    expect(await removedAt()).toBeInstanceOf(Date);
 
     const verifyClient = await connectImap({ user: ctx.testEmail, password: ctx.testPassword });
     try {

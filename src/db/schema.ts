@@ -97,6 +97,7 @@ export interface MessageTable {
   keywords: Sealed | null;
   keywords_hashes: Generated<Buffer[]>;
   expunged_at: Date | null;
+  removed_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
