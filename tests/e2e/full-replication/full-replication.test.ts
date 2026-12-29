@@ -163,23 +163,24 @@ describe("E2E: full replication", () => {
       expect(row.body_text.length).toBeGreaterThan(0);
     }
 
-    // The jsonb columns must hold real JSON documents, not JSON-encoded strings.
-    // A string here is queryable by nothing: no ->, ->>, @> or index operator
-    // reaches inside it, which silently breaks every consumer that filters on
-    // recipients or headers.
-    const shapes = await ctx.pgSql`
-      SELECT jsonb_typeof(to_addrs)    AS to_kind,
-             jsonb_typeof(raw_headers) AS headers_kind,
-             to_addrs #>> '{0}'         AS first_recipient
-      FROM messages
-      WHERE folder_id = ${folderId} AND expunged_at IS NULL AND to_addrs IS NOT NULL
-      LIMIT 5
-    `;
-    expect(shapes.length).toBeGreaterThan(0);
-    for (const row of shapes) {
-      expect(row.to_kind).toBe("array");
-      expect(row.headers_kind).toBe("object");
-      expect(row.first_recipient).toBeTruthy();
+    // The sealed JSON columns must hold real JSON documents, not JSON-encoded strings:
+    // opened, the envelope's recipient list is an array and the headers an object.
+    const shaped = (
+      await openRows(
+        "messages",
+        ctx.pgSql`
+        SELECT * FROM messages
+        WHERE folder_id = ${folderId} AND expunged_at IS NULL
+      `,
+      )
+    )
+      .filter((row) => row.to_addrs != null)
+      .slice(0, 5);
+    expect(shaped.length).toBeGreaterThan(0);
+    for (const row of shaped) {
+      expect(Array.isArray(row.to_addrs)).toBe(true);
+      expect(typeof row.raw_headers).toBe("object");
+      expect(row.to_addrs[0]).toBeTruthy();
     }
   }, 60_000);
 
@@ -247,17 +248,20 @@ describe("E2E: full replication", () => {
     expect(msgRows[0].subject).toContain("Attachment Test");
     expect(msgRows[0].body_text).toContain("binary attachment");
 
+    const seal = sealOf(ctx.accountId);
     const attRows = await ctx.pgSql`
       SELECT filename, content_type, size_bytes, data
       FROM attachments
       WHERE message_id = ${msgRows[0].id}
     `;
     expect(attRows).toHaveLength(1);
-    expect(attRows[0].filename).toBe(ATTACHMENT_FILENAME);
+    expect(seal.openText("attachment.filename", attRows[0].filename as Buffer)).toBe(
+      ATTACHMENT_FILENAME,
+    );
     expect(attRows[0].content_type).toBe("application/octet-stream");
     expect(attRows[0].size_bytes).toBe(ATTACHMENT_SIZE);
 
-    const storedData = attRows[0].data as Buffer;
+    const storedData = seal.open("attachment.data", attRows[0].data as Buffer);
     expect(storedData.length).toBe(ATTACHMENT_SIZE);
     expect(Buffer.compare(storedData, attachmentData)).toBe(0);
   });
@@ -293,12 +297,15 @@ describe("E2E: full replication", () => {
 
     // A hole in the middle, which is what a failed store leaves behind: the row simply
     // is not there, and nothing else in the sync engine would ever look for it.
-    const [hole] = await ctx.pgSql<{ id: string; imap_uid: string; subject: string }[]>`
-      SELECT id, imap_uid, subject FROM messages
+    const [hole] = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND expunged_at IS NULL
       ORDER BY imap_uid::integer
       OFFSET 5 LIMIT 1
-    `;
+    `,
+    );
     await ctx.pgSql`DELETE FROM messages WHERE id = ${hole.id}`;
 
     const repaired = await inbound.fullSync(folderId, imapName);
