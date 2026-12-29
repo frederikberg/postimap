@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
-import { parseMessage } from "../../src/protocol/mime-parser.js";
+import { snippetOf } from "../../src/protocol/message-sync.js";
+import { mediaType, parseMessage } from "../../src/protocol/mime-parser.js";
 
 const FIXTURES_DIR = path.resolve(import.meta.dirname, "../fixtures/emails");
 
@@ -273,5 +274,41 @@ describe("parseMessage — references/inReplyTo", () => {
 
     expect(parsed.inReplyTo).toBeNull();
     expect(parsed.references).toBeNull();
+  });
+});
+
+describe("mediaType", () => {
+  test.each([
+    ["Application/PDF; name=x.pdf", "application/pdf"],
+    [
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ],
+    ["text/calendar", "text/calendar"],
+    ["Anna's holiday pictures", "application/octet-stream"],
+    ["", "application/octet-stream"],
+    [undefined, "application/octet-stream"],
+  ])("%s is stored as %s", (stated, stored) => {
+    expect(mediaType(stated)).toBe(stored);
+  });
+});
+
+describe("the first words of a message", () => {
+  test.each([
+    [
+      "________________________________\nVon: Anna <anna@example.com>\nGesendet: Montag\n" +
+        "An: Ben\nBetreff: Zug\n\nWir nehmen den um acht.",
+      "Wir nehmen den um acht.",
+    ],
+    [
+      "---------- Forwarded message ---------\r\nFrom: A <a@x.org>\r\nDate: Mon\r\n" +
+        "Subject: Hi\r\n\r\nSee   you\r\nthere",
+      "See you there",
+    ],
+    ["View this email in your browser\n(https://x.org/1)\nBig news", "Big news"],
+    ["To be honest: no.\nReally", "To be honest: no. Really"],
+    ["From: only a header", "From: only a header"],
+  ])("%j begins with %j", (text, first) => {
+    expect(snippetOf(text)).toBe(first);
   });
 });

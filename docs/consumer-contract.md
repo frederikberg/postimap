@@ -381,7 +381,7 @@ a lock in the middle of the copy.
 | `id` | readable | read | A random id. It names the row and says nothing about what is in it. |
 | `message_id` | readable | read | Which message the attachment belongs to. |
 | `filename` | sealed | read | The file's name. `attachment.filename`, text |
-| `content_type` | readable | read | The kind of file (PDF, picture, calendar invitation), so that invitations and pictures are found without opening every attachment. |
+| `content_type` | readable | read | The kind of file (PDF, picture, calendar invitation), so that invitations and pictures are found without opening every attachment. A media type without parameters; `application/octet-stream` where the sender stated something else. |
 | `content_id` | sealed | read | The name the message's formatted text uses for an embedded picture. `attachment.content_id`, text |
 | `is_inline` | readable | read | Whether the file is a picture inside the text rather than an attachment to save. |
 | `size_bytes` | readable | read | How large the file is. |
@@ -758,7 +758,7 @@ account polls every `dav.poll_seconds`; the `sync` command wakes it early.
 | `href_hash` | hash | read | Of href, `dav_collection.href`. Shows only whether two rows of one account hold the same address on the server; the value itself cannot be worked out from it. |
 | `slug` | sealed | insert | The last part of its address, chosen when it was created. `dav_collection.slug`, text |
 | `display_name` | sealed | insert, update | Its name. `dav_collection.display_name`, text |
-| `color` | readable | insert, update | The colour it is drawn in. |
+| `color` | readable | insert, update | The colour it is drawn in, `#` and 3 to 8 hex digits. A server's colour of another form is NULL. |
 | `description` | sealed | insert, update | Its description. `dav_collection.description`, text |
 | `supported_components` | readable | read | Whether it holds events, tasks or journal entries. |
 | `read_only` | readable | read | Whether the server allows changes. |

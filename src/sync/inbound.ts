@@ -205,6 +205,7 @@ export class InboundSync {
             this.seal,
             folderId,
             changes.flagChanged,
+            { yieldToQueued: true },
           );
         }
 
