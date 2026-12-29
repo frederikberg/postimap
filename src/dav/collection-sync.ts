@@ -1,4 +1,5 @@
 import type { Kysely } from "kysely";
+import { sql } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import { type AccountSeal, LockedError } from "../keys/account-seal.js";
@@ -110,6 +111,9 @@ async function applyEntries(
     db,
     async (trx) => {
       for (const entry of entries) {
+        // One entry the database refuses must not take the others with it, as it would by
+        // ending the transaction; what ends that for another reason ends the sync.
+        await sql`SAVEPOINT entry`.execute(trx);
         try {
           if (entry.status === 404) {
             const result = await trx
@@ -169,6 +173,7 @@ async function applyEntries(
           upserted++;
         } catch (err) {
           if (err instanceof LockedError) throw err;
+          await sql`ROLLBACK TO SAVEPOINT entry`.execute(trx);
           errors++;
           log.error({ err, collectionId: collection.id }, "Failed to apply a DAV entry");
         }
