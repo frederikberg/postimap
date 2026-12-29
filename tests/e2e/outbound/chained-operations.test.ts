@@ -31,13 +31,12 @@ beforeAll(async () => {
     await setupClient.logout();
   }
 
-  const rows = await ctx.pgSql<{ id: string; imap_name: string }[]>`
-    INSERT INTO folders (account_id, imap_name) VALUES
-      (${ctx.accountId}, 'Middle'), (${ctx.accountId}, 'Final')
-    RETURNING id::text AS id, imap_name
-  `;
-  middleId = rows.find((r) => r.imap_name === "Middle")?.id as string;
-  finalId = rows.find((r) => r.imap_name === "Final")?.id as string;
+  middleId = randomUUID();
+  finalId = randomUUID();
+  await ctx.pgSql`INSERT INTO folders ${ctx.pgSql([
+    sealRow("folders", { id: middleId, account_id: ctx.accountId, imap_name: "Middle" }),
+    sealRow("folders", { id: finalId, account_id: ctx.accountId, imap_name: "Final" }),
+  ])}`;
   // Those inserts are consumer-shaped and enqueue folder_create for mailboxes that
   // already exist; draining settles them so the assertions below see only their own work.
   await makeProcessor().drain(ctx.accountId);
