@@ -954,6 +954,17 @@ export class OutboundProcessor {
       }
 
       const entries = group.map((g) => g.entry);
+      const removed = entries.flatMap((entry) => entry.message_id ?? []);
+      if (removed.length > 0) {
+        await withSyncWriter(this.db, (trx) =>
+          trx
+            .updateTable("messages")
+            .set({ removed_at: new Date() })
+            .where("id", "in", removed)
+            .where("expunged_at", "is not", null)
+            .execute(),
+        );
+      }
       await this.markCompletedBatch(entries);
       await this.logAuditBatch(accountId, entries);
     } catch (err) {
