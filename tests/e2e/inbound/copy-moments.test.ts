@@ -251,6 +251,50 @@ describe("E2E: old mail copied again stays old", () => {
     for (const notice of notices) expect(notice.error_class).toBe("conflict");
   });
 
+  test("writes already taken up when the renumbering is found: one lands, one hits no other mail", async () => {
+    await runningWith("Work", ["marked"]);
+    await put("INBOX", ["moved"]);
+    await mirrors(["marked", "moved"]);
+    await ctx.lock();
+    await ctx.reaches("locked");
+    await renumber("Work", ["marked"]);
+    await forget();
+    const rows = await ctx.rows("messages");
+    const inWork = rows.find((row) => row.subject === "marked");
+    const moved = rows.find((row) => row.subject === "moved");
+    await ctx.pgSql`UPDATE messages SET folder_id = ${inWork.folder_id}, imap_uid = NULL WHERE id = ${moved.id}`;
+    await ctx.pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${inWork.id}`;
+    // Taken up, but not begun before the sync has the folder open and wants to give them up.
+    const taking = await pauseAt(ctx.pgSql, {
+      table: "sync_queue",
+      event: "UPDATE",
+      when: "NEW.status = 'processing'",
+    });
+    ctx.unlock();
+    await taking.reached();
+    await waitFor(
+      async () =>
+        (
+          await ctx.pgSql`SELECT 1 FROM pg_stat_activity
+                          WHERE wait_event_type = 'Lock' AND query LIKE '%renumber%' OR
+                                wait_event_type = 'Lock' AND query LIKE '%status = ''dead''%'`
+        ).length > 0,
+      { timeout: 20_000 },
+    );
+    await taking.release();
+
+    await waitFor(async () => (await ctx.mua.status("Work", { messages: true })).messages === 2, {
+      timeout: 20_000,
+    });
+    await aWhile();
+    await mirrors(["marked", "moved"]);
+    expect((await ctx.mua.status("Work", { messages: true })).messages).toBe(2);
+    expect(await announced()).toEqual([]);
+    expect(
+      (await ctx.rows("messages")).find((row) => row.id === moved.id)?.imap_uid,
+    ).not.toBeNull();
+  });
+
   test("an account removed and added again: its mail is a first copy, not news", async () => {
     await runningWith("Work", names(4));
     const [row] = await ctx.pgSql`SELECT connection FROM accounts`;
