@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
+import type { LibraryError } from "./util/failure.js";
 
 export interface SmtpConnection {
   host: string;
@@ -27,6 +28,15 @@ export function smtpTransportOptions(conn: SmtpConnection): SMTPTransport.Option
   };
 }
 
+/** How a transmission ended. */
+export type Transmission =
+  /** The server took the message. */
+  | { outcome: "accepted" }
+  /** Nothing left: the server never saw the end of the message, or it said no. */
+  | { outcome: "not sent"; err: unknown }
+  /** The server may have the whole message and gave no answer that settles it. */
+  | { outcome: "unconfirmed"; err: unknown };
+
 /**
  * Transmit composed bytes over SMTP.
  *
@@ -35,14 +45,19 @@ export function smtpTransportOptions(conn: SmtpConnection): SMTPTransport.Option
  * so a failure up to and including `beforeLastByte` means nothing was sent; after it, only
  * the server's answer says whether the message was taken.
  */
-export function transmit(
+export async function transmit(
   options: SMTPTransport.Options,
   message: { envelope: { from: string | false; to: string[] }; messageId: string; raw: Buffer },
   beforeLastByte: () => Promise<void>,
-): Promise<void> {
+): Promise<Transmission> {
+  let failed = false;
+  let endGiven = false;
+  let handingOver: Promise<void> | undefined;
   async function* body() {
     yield message.raw;
-    await beforeLastByte();
+    handingOver = beforeLastByte();
+    await handingOver;
+    endGiven = !failed;
   }
   const transport = new SMTPTransport(options);
   // The transport's own interface, as nodemailer's mailer calls it. The body is handed over
@@ -55,7 +70,17 @@ export function transmit(
       createReadStream: () => Readable.from(body()),
     },
   };
-  return new Promise((resolve, reject) => {
-    transport.send(mail as never, (err: Error | null) => (err ? reject(err) : resolve()));
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      transport.send(mail as never, (err: Error | null) => (err ? reject(err) : resolve()));
+    });
+    return { outcome: "accepted" };
+  } catch (err) {
+    failed = true;
+    // Still being written when the connection broke: over before the caller takes it back.
+    await handingOver?.catch(() => {});
+    // Only a complete 4xx or 5xx reply is a refusal; anything else leaves it open.
+    const refused = ((err as LibraryError).responseCode ?? 0) >= 400;
+    return { outcome: endGiven && !refused ? "unconfirmed" : "not sent", err };
+  }
 }

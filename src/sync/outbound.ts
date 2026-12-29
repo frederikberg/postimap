@@ -278,6 +278,7 @@ export class OutboundProcessor {
       release: (ids) => this.releaseClaims(ids),
       schedule: (accountId) => this.scheduleBatch(accountId),
       overdue: (stallSeconds) => this.overdueAccounts(stallSeconds),
+      processing: () => this.processing(),
     });
   }
 
@@ -400,6 +401,14 @@ export class OutboundProcessor {
       .updateTable("sync_queue")
       .set({ status: "pending" })
       .where("id", "in", ids)
+      .where("status", "=", "processing")
+      .execute();
+  }
+
+  private processing(): Promise<{ id: string; accountId: string }[]> {
+    return this.db
+      .selectFrom("sync_queue")
+      .select(["id", "account_id as accountId"])
       .where("status", "=", "processing")
       .execute();
   }
