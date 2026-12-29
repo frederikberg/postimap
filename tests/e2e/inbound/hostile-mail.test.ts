@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "vitest";
 import { type MomentContext, setupMoment } from "../../setup/moment-context.js";
-import { waitFor } from "../../setup/wait-for.js";
 
 let ctx: MomentContext;
 afterEach(async () => {
@@ -49,7 +48,7 @@ test("E2E: no mail is left out for what is in it", async () => {
   for (const raw of Object.values(HOSTILE)) await ctx.mua.append("INBOX", raw);
   await ctx.start();
   await ctx.reaches("active");
-  await waitFor(async () => (await ctx.rows("folders"))[0].initial_sync_done);
+  await ctx.copied();
 
   const rows = await ctx.rows("messages");
   const mirrored = new Set(rows.map((row) => Number(row.imap_uid)));

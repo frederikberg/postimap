@@ -25,6 +25,8 @@ export interface MomentContext extends E2EContext {
   lock(): Promise<void>;
   unlock(): void;
   reaches(state: string): Promise<void>;
+  /** Every folder has had its first copy: whatever arrives from here on is new mail. */
+  copied(): Promise<void>;
   /** All rows of a table, opened. */
   // biome-ignore lint/suspicious/noExplicitAny: rows of any table
   rows(table: Parameters<typeof openRows>[0]): Promise<any[]>;
@@ -72,6 +74,16 @@ export async function setupMoment(prefix: string, folders: string[] = []): Promi
   ctx.reaches = async (state) => {
     await waitFor(
       async () => (await base.pgSql`SELECT 1 FROM accounts WHERE state = ${state}`).length > 0,
+      { timeout: 30_000 },
+    );
+  };
+  ctx.copied = async () => {
+    await waitFor(
+      async () => {
+        const folders = await base.pgSql`
+          SELECT initial_sync_done FROM folders WHERE deleted_at IS NULL`;
+        return folders.length > 0 && folders.every((folder) => folder.initial_sync_done);
+      },
       { timeout: 30_000 },
     );
   };
