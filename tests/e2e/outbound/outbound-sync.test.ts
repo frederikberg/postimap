@@ -11,6 +11,8 @@ import {
   testCapabilities,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -81,6 +83,7 @@ function makeProcessor(): OutboundProcessor {
     60_000,
     60_000,
     5,
+    sealOf,
   );
 }
 
@@ -90,11 +93,7 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(uniqueSubject, "Body for outbound flag test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, is_seen)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)},
-        ${uniqueSubject}, false)
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject, is_seen: false }))}`;
 
     // App sets is_seen=true (trigger fires -> sync_queue entry with flag_add \\Seen)
     await ctx.pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
@@ -129,10 +128,7 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(uniqueSubject, "Body for outbound delete test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)}, ${uniqueSubject})
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject }))}`;
 
     // App-level soft delete
     await ctx.pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${msgId}`;
@@ -173,16 +169,10 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     } finally {
       await setupClient.logout();
     }
-    await ctx.pgSql`
-      INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-      VALUES (${trashFolderId}, ${ctx.accountId}, 'Trash', 'Trash', 'trash')
-    `;
+    await ctx.pgSql`INSERT INTO folders ${ctx.pgSql(sealRow("folders", { id: trashFolderId, account_id: ctx.accountId, imap_name: "Trash", display_name: "Trash", special_use: "trash" }))}`;
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)}, ${uniqueSubject})
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject }))}`;
 
     // App-level move: change folder_id from INBOX to Trash
     await ctx.pgSql`UPDATE messages SET folder_id = ${trashFolderId} WHERE id = ${msgId}`;
@@ -226,11 +216,7 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(uniqueSubject, "Body for outbound coalescing test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, is_seen)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)},
-        ${uniqueSubject}, false)
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject, is_seen: false }))}`;
 
     // Rapid 5x toggle: false->true->false->true->false->true
     for (let i = 0; i < 5; i++) {
@@ -248,10 +234,13 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     await refreshSharedClient();
     await makeProcessor().drain(ctx.accountId);
 
-    const coalescedAudits = await ctx.pgSql`
-      SELECT detail FROM sync_audit
+    const coalescedAudits = await openRows(
+      "sync_audit",
+      ctx.pgSql`
+      SELECT * FROM sync_audit
       WHERE message_id = ${msgId} AND detail::text LIKE '%coalesced%'
-    `;
+    `,
+    );
     expect(coalescedAudits.length).toBeGreaterThanOrEqual(1);
 
     const totalCompleted = await ctx.pgSql`
@@ -266,10 +255,7 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(uniqueSubject, "Body for outbound keyword test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, keywords)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)}, ${uniqueSubject}, '{}')
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject: uniqueSubject, keywords: "{}" }))}`;
 
     // App sets a custom label -- previously dead-lettered on first touch since the
     // trigger enqueued {keywords_old, keywords_new} instead of the {flag} shape the
@@ -321,11 +307,7 @@ describe("E2E: outbound sync (PG -> IMAP)", () => {
     const imapUid = await deliverAndGetUid(subject, "Body for the abandoned flag test.");
 
     const msgId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, message_id, is_seen)
-      VALUES (${msgId}, ${ctx.accountId}, ${ctx.folderId}, ${String(imapUid)},
-        ${subject}, ${`<doomed-${randomUUID()}@test.local>`}, false)
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: msgId, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(imapUid), subject, message_id: `<doomed-${randomUUID()}@test.local>`, is_seen: false }))}`;
     await ctx.pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
 
     // Strip the flag out of the payload: processEntry abandons that immediately, which is

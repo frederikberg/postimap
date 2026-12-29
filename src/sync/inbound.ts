@@ -10,6 +10,7 @@ import {
   selectSyncTier,
 } from "../imap/capabilities.js";
 import type { ImapClient } from "../imap/pool.js";
+import { type AccountSeal, LockedError } from "../keys/account-seal.js";
 import {
   expungeMessages,
   fetchAndStoreMessages,
@@ -18,6 +19,7 @@ import {
 } from "../protocol/message-sync.js";
 import { settleMovedUids } from "../protocol/moved-uid.js";
 import { SyncAbortedError, throwIfAborted } from "../util/abort.js";
+import { type Failure, failureOf, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import {
   detectChanges,
@@ -45,7 +47,7 @@ export interface SyncResult {
   newMessages: number;
   updatedFlags: number;
   deletedMessages: number;
-  errors: string[];
+  errors: Failure[];
   /**
    * True when the failure in `errors` came from a dead IMAP connection rather than
    * something scoped to this folder. Every remaining folder in the caller's cycle would
@@ -71,13 +73,17 @@ export class InboundSync {
   constructor(
     private client: ImapClient,
     private db: Kysely<Database>,
-    private accountId: string,
+    private seal: AccountSeal,
     private capabilities: ServerCapabilities,
     /** Above this size a message is stored as envelope+flags only; see message-sync.ts. */
     private maxMessageBytes?: number,
     /** How long the full-diff tier may skip a cycle whose mailbox counters have not moved. */
     private fullTierMaxSkipMs = 0,
   ) {}
+
+  private get accountId(): string {
+    return this.seal.accountId;
+  }
 
   /**
    * Incremental sync for a single folder.
@@ -120,7 +126,7 @@ export class InboundSync {
       try {
         let mailbox = this.client.client.mailbox;
         if (!mailbox) {
-          result.errors.push("Failed to open mailbox");
+          result.errors.push({ text: "Failed to open mailbox", errorClass: "server_refused" });
           return result;
         }
 
@@ -141,17 +147,8 @@ export class InboundSync {
         // no longer identifies the same message, so the folder's messages are wiped
         // before refetching rather than upserted onto (and silently corrupting) old rows.
         if (pins.uidvalidity !== null && mailbox.uidValidity !== pins.uidvalidity) {
-          log.warn(
-            { folderId, folderImapName },
-            "UIDVALIDITY changed, resetting folder and performing full resync",
-          );
+          // fullSync() makes the same comparison and starts the folder over.
           releaseLock();
-          // Before the rows go: a queued operation is a UID captured under the old
-          // numbering, and applying one after a renumbering can act on a different
-          // message entirely. Dead-lettering them tells the consumer its write never
-          // landed rather than letting it hit the wrong mail.
-          await invalidateFolderQueue(this.db, folderId);
-          await resetFolderMessages(this.db, folderId);
           return this.fullSync(folderId, folderImapName, false, signal);
         }
 
@@ -178,7 +175,7 @@ export class InboundSync {
         // CONDSTORE/QRESYNC for good and redo this folder under the full-diff tier, which
         // compares real flag content instead of trusting the server's filtering.
         if (changes.changedSinceUnsupported) {
-          await this.downgradeOffCondstore(folderId, folderImapName);
+          await this.downgradeOffCondstore(folderId);
           releaseLock();
           return this.syncFolder(folderId, folderImapName, signal);
         }
@@ -188,7 +185,7 @@ export class InboundSync {
           result.newMessages = await fetchAndStoreMessages(
             this.client.client,
             this.db,
-            this.accountId,
+            this.seal,
             folderId,
             changes.newUids,
             { signal, maxMessageBytes: this.maxMessageBytes },
@@ -197,7 +194,7 @@ export class InboundSync {
 
         // 7. Update changed flags
         if (changes.flagChanged.length > 0) {
-          await updateFlags(this.db, folderId, changes.flagChanged);
+          await updateFlags(this.db, this.seal, folderId, changes.flagChanged);
           result.updatedFlags = changes.flagChanged.length;
         }
 
@@ -230,7 +227,6 @@ export class InboundSync {
       log.info(
         {
           folderId,
-          folderImapName,
           newMessages: result.newMessages,
           updatedFlags: result.updatedFlags,
           deletedMessages: result.deletedMessages,
@@ -238,19 +234,20 @@ export class InboundSync {
         "Folder sync complete",
       );
     } catch (err) {
-      if (err instanceof SyncAbortedError) {
-        // Shutdown in progress, not a sync failure -- propagate so the caller's folder
-        // loop stops instead of moving on to the next folder.
+      if (err instanceof SyncAbortedError || err instanceof LockedError) {
+        // Shutdown in progress or the account's keys are gone, not a sync failure --
+        // propagate so the caller's folder loop stops instead of moving on to the next
+        // folder.
         throw err;
       }
 
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const failure = failureOf(err);
       // A connection-level error will fail identically for every remaining folder in
       // this cycle; the caller checks this flag to abort rather than keep looping.
       const connectionLost = !this.client.isConnected();
-      result.errors.push(errMsg);
+      result.errors.push(failure);
       result.connectionLost = connectionLost;
-      log.error({ err, folderId, folderImapName, connectionLost }, "Folder sync failed");
+      log.error({ err, folderId, connectionLost }, "Folder sync failed");
 
       if (connectionLost) {
         return result;
@@ -260,7 +257,10 @@ export class InboundSync {
       // folder's problem, and every other folder would race to write the same message).
       await this.db
         .updateTable("folders")
-        .set({ sync_error: errMsg })
+        .set({
+          sync_error: this.seal.sealText("folder.sync_error", failure.text),
+          sync_error_class: failure.errorClass,
+        })
         .where("id", "=", folderId)
         .execute()
         .catch((dbErr) => {
@@ -297,14 +297,16 @@ export class InboundSync {
       try {
         const mailbox = this.client.client.mailbox;
         if (!mailbox) {
-          result.errors.push("Failed to open mailbox");
+          result.errors.push({ text: "Failed to open mailbox", errorClass: "server_refused" });
           return result;
         }
+
+        const replaying = await this.startOverIfRenumbered(folderId, mailbox.uidValidity);
 
         // Search all UIDs
         const allUids = await this.client.client.search({ all: true }, { uid: true });
         if (allUids === undefined) {
-          throw new Error(`UID SEARCH on ${folderImapName} ran with no mailbox selected`);
+          throw new OperationError("UID SEARCH ran with no mailbox selected", "internal");
         }
 
         // The denominator, written before a single body is fetched. `total_count` is the
@@ -316,7 +318,7 @@ export class InboundSync {
         }
 
         if (allUids === false || allUids.length === 0) {
-          log.info({ folderId, folderImapName }, "Folder is empty");
+          log.info({ folderId }, "Folder is empty");
           await this.updateFolderState(folderId, mailbox, mailbox.highestModseq ?? null);
         } else {
           // Diff first, in both directions. What the server has and PG lacks is fetched;
@@ -342,10 +344,10 @@ export class InboundSync {
             result.newMessages = await fetchAndStoreMessages(
               this.client.client,
               this.db,
-              this.accountId,
+              this.seal,
               folderId,
               missingUids,
-              { backfill, signal, maxMessageBytes: this.maxMessageBytes },
+              { backfill, replaying, signal, maxMessageBytes: this.maxMessageBytes },
             );
           }
 
@@ -359,6 +361,9 @@ export class InboundSync {
 
           // Update folder state
           await this.updateFolderState(folderId, mailbox, mailbox.highestModseq ?? null);
+        }
+        if (replaying) {
+          await this.db.deleteFrom("folder_replays").where("folder_id", "=", folderId).execute();
         }
       } finally {
         lock.release();
@@ -377,29 +382,66 @@ export class InboundSync {
       log.info(
         {
           folderId,
-          folderImapName,
           newMessages: result.newMessages,
           deletedMessages: result.deletedMessages,
         },
         "Full sync complete",
       );
     } catch (err) {
-      if (err instanceof SyncAbortedError) {
-        log.info({ folderId, folderImapName }, "Full sync aborted (shutdown)");
+      if (err instanceof SyncAbortedError || err instanceof LockedError) {
+        log.info({ folderId }, "Full sync cut short");
         throw err;
       }
 
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const failure = failureOf(err);
       const connectionLost = !this.client.isConnected();
-      result.errors.push(errMsg);
+      result.errors.push(failure);
       result.connectionLost = connectionLost;
-      log.error({ err, folderId, folderImapName, connectionLost }, "Full sync failed");
+      log.error({ err, folderId, connectionLost }, "Full sync failed");
     }
 
     return result;
   }
 
-  /** Build FolderState from PG for change detection */
+  /**
+   * Compare the folder's numbering with the one its rows were mirrored under and, if the
+   * server has renumbered it, remove the rows before anything is compared by UID. Every
+   * start and every resumption after a lock comes through here, since a folder can be
+   * renumbered while nobody watches.
+   *
+   * Returns whether the folder is being mirrored again: now, or since an earlier run that
+   * did not get to the end.
+   */
+  private async startOverIfRenumbered(folderId: string, uidValidity: bigint): Promise<boolean> {
+    const { uidvalidity } = await this.getFolderPins(folderId);
+    if (uidvalidity !== null && uidvalidity !== uidValidity) {
+      log.warn({ folderId }, "UIDVALIDITY changed, mirroring the folder again");
+      // Before the rows go: a queued operation is a UID captured under the old numbering,
+      // and applying one after a renumbering can act on a different message entirely.
+      // Dead-lettering them tells the consumer its write never landed rather than letting
+      // it hit the wrong mail.
+      await invalidateFolderQueue(this.db, this.seal, folderId);
+      await resetFolderMessages(this.db, folderId, uidValidity);
+      return true;
+    }
+    if (uidvalidity === null) {
+      // Recorded before the first row, not after the last one: a first copy that is cut
+      // short and resumed much later has to notice a renumbering too.
+      await this.db
+        .updateTable("folders")
+        .set({ uidvalidity: String(uidValidity) })
+        .where("id", "=", folderId)
+        .execute();
+    }
+    const pending = await this.db
+      .selectFrom("folder_replays")
+      .select("folder_id")
+      .where("folder_id", "=", folderId)
+      .limit(1)
+      .executeTakeFirst();
+    return pending !== undefined;
+  }
+
   /** The `folders` row's own sync bookkeeping. One row, no message-table read. */
   private async getFolderPins(folderId: string): Promise<FolderPins> {
     const folder = await this.db
@@ -490,7 +532,7 @@ export class InboundSync {
       if (msg.is_answered) flags.add("\\Answered");
       if (msg.is_draft) flags.add("\\Draft");
       if (msg.is_deleted) flags.add("\\Deleted");
-      for (const kw of msg.keywords ?? []) {
+      for (const kw of this.seal.openJson<string[]>("message.keywords", msg.keywords) ?? []) {
         flags.add(kw);
       }
       knownFlags.set(uid, flags);
@@ -566,7 +608,7 @@ export class InboundSync {
    * the folder does not hold is left alone: nothing here proves it is gone.
    */
   private async resolveStrandedMoves(folderId: string, folderImapName: string): Promise<void> {
-    const stranded = await sql<{ id: string; message_id: string }>`
+    const stranded = await sql<{ id: string; message_id: Buffer }>`
       SELECT m.id, m.message_id FROM messages m
       WHERE m.folder_id = ${folderId}
         AND m.imap_uid IS NULL
@@ -595,7 +637,7 @@ export class InboundSync {
     try {
       for (const row of stranded.rows) {
         const uids = await this.client.client.search(
-          { header: { "message-id": row.message_id } },
+          { header: { "message-id": this.seal.openText("message.message_id", row.message_id) } },
           { uid: true },
         );
         if (!uids || uids.length === 0) continue;
@@ -610,7 +652,7 @@ export class InboundSync {
 
     const folded = await settleMovedUids(this.db, settled);
     log.info(
-      { folderId, folderImapName, adopted: settled.length - folded.length, folded: folded.length },
+      { folderId, adopted: settled.length - folded.length, folded: folded.length },
       "Resolved moved messages left without a UID",
     );
   }
@@ -667,15 +709,15 @@ export class InboundSync {
    * never selects "condstore"/"qresync" again for this account, so `changedSinceUnsupported`
    * can only ever be produced here a single time in the first place.
    */
-  private async downgradeOffCondstore(folderId: string, folderImapName: string): Promise<void> {
+  private async downgradeOffCondstore(folderId: string): Promise<void> {
     if (this.capabilities.condstoreUnreliable) return;
 
     log.warn(
-      { accountId: this.accountId, folderId, folderImapName },
+      { accountId: this.accountId, folderId },
       "CONDSTORE/QRESYNC enabled but CHANGEDSINCE is not actually filtering (no MODSEQ on any response) -- downgrading this account to the full-diff tier",
     );
     markCondstoreUnreliable(this.capabilities);
-    await cacheCapabilities(this.db, this.accountId, this.capabilities);
+    await cacheCapabilities(this.db, this.seal, this.capabilities);
   }
 
   /**
@@ -695,6 +737,7 @@ export class InboundSync {
         highestmodseq: highestModseq !== null ? String(highestModseq) : null,
         last_synced_at: new Date(),
         sync_error: null,
+        sync_error_class: null,
       })
       .where("id", "=", folderId)
       .execute();

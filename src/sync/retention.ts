@@ -1,4 +1,5 @@
 import type { Kysely } from "kysely";
+import { sql } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import { SyncAbortedError, throwIfAborted } from "../util/abort.js";
@@ -14,6 +15,7 @@ export interface RetentionConfig {
   purgeFoldersAfterDays: number;
   auditDays: number;
   notificationsDays: number;
+  journalDays: number;
 }
 
 export interface PurgeResult {
@@ -22,6 +24,7 @@ export interface PurgeResult {
   queueDeleted: number;
   auditDeleted: number;
   notificationsDeleted: number;
+  journalDeleted: number;
 }
 
 function daysAgo(days: number): Date {
@@ -201,12 +204,22 @@ export async function purgeExpired(
     if (count < BATCH_SIZE) break;
   }
 
+  throwIfAborted(signal);
+
+  // The function remembers, per account, how far it cleared, which is how a reader that
+  // stopped before that point learns that it missed lines.
+  const purged = await sql<{ removed: string }>`
+    SELECT journal_purge(${daysAgo(config.journalDays)}) AS removed
+  `.execute(db);
+  const journalDeleted = Number(purged.rows[0].removed);
+
   const result: PurgeResult = {
     messagesDeleted: messagesDeleted + cascadedMessages,
     foldersDeleted,
     queueDeleted,
     auditDeleted,
     notificationsDeleted,
+    journalDeleted,
   };
   if (Object.values(result).some((n) => n > 0)) {
     log.info(result, "Retention purge complete");

@@ -15,6 +15,7 @@ import {
   createTestSchema,
   dropTestSchema,
 } from "../../setup/pg-helpers.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
 const testEmail = `folder-test-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
@@ -95,7 +96,7 @@ describe("syncFoldersToPg", () => {
   test("creates new folders on first sync", async () => {
     const folders = await discoverFolders(imapClient.client);
     const caps = detectCapabilities(imapClient.client);
-    const result = await syncFoldersToPg(db, accountId, folders, caps);
+    const result = await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
     expect(result.created.length).toBeGreaterThan(0);
     expect(result.created).toContain("INBOX");
@@ -114,7 +115,7 @@ describe("syncFoldersToPg", () => {
   test("re-discovery produces no changes", async () => {
     const folders = await discoverFolders(imapClient.client);
     const caps = detectCapabilities(imapClient.client);
-    const result = await syncFoldersToPg(db, accountId, folders, caps);
+    const result = await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
     expect(result.created).toHaveLength(0);
     expect(result.softDeleted).toHaveLength(0);
@@ -129,7 +130,7 @@ describe("syncFoldersToPg", () => {
     try {
       const folders = await discoverFolders(imapClient.client);
       const caps = detectCapabilities(imapClient.client);
-      const result = await syncFoldersToPg(db, accountId, folders, caps);
+      const result = await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
       expect(result.created).toContain(newFolderName);
     } finally {
@@ -144,7 +145,7 @@ describe("syncFoldersToPg", () => {
 
     let folders = await discoverFolders(imapClient.client);
     let caps = detectCapabilities(imapClient.client);
-    await syncFoldersToPg(db, accountId, folders, caps);
+    await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
     const folderRow = await db
       .selectFrom("folders")
@@ -159,7 +160,7 @@ describe("syncFoldersToPg", () => {
     // Re-sync
     folders = await discoverFolders(imapClient.client);
     caps = detectCapabilities(imapClient.client);
-    const result = await syncFoldersToPg(db, accountId, folders, caps);
+    const result = await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
     expect(result.softDeleted).toContain(tempFolder);
 
@@ -185,7 +186,7 @@ describe("syncFoldersToPg", () => {
       .execute();
     expect(beforeRows.length).toBeGreaterThan(0);
 
-    await expect(syncFoldersToPg(db, accountId, [], caps)).rejects.toThrow(
+    await expect(syncFoldersToPg(db, sealOf(accountId), [], caps)).rejects.toThrow(
       /LIST returned zero folders/,
     );
 
@@ -214,7 +215,7 @@ describe("syncFoldersToPg", () => {
       expect(folders.find((f) => f.imapName === name)?.subscribed).toBe(true);
 
       const caps = detectCapabilities(imapClient.client);
-      await syncFoldersToPg(db, accountId, folders, caps);
+      await syncFoldersToPg(db, sealOf(accountId), folders, caps);
 
       const row = await db
         .selectFrom("folders")
@@ -229,7 +230,7 @@ describe("syncFoldersToPg", () => {
       await imapClient.client.mailboxUnsubscribe(name);
       const unsubscribed = await discoverFolders(imapClient.client);
       expect(unsubscribed.find((f) => f.imapName === name)?.subscribed).toBe(false);
-      await syncFoldersToPg(db, accountId, unsubscribed, caps);
+      await syncFoldersToPg(db, sealOf(accountId), unsubscribed, caps);
 
       const after = await db
         .selectFrom("folders")
@@ -267,7 +268,7 @@ describe("syncFoldersToPg", () => {
       expect(folders.map((f) => f.imapName)).toContain(child);
       expect(folders.map((f) => f.imapName)).not.toContain(parent);
 
-      const result = await syncFoldersToPg(db, accountId, folders, caps);
+      const result = await syncFoldersToPg(db, sealOf(accountId), folders, caps);
       expect(result.created).toContain(child);
       expect(result.softDeleted).toContain(parent);
 
@@ -275,7 +276,7 @@ describe("syncFoldersToPg", () => {
       const selectable = await discoverFolders(imapClient.client);
       expect(selectable.map((f) => f.imapName)).toContain(parent);
 
-      const back = await syncFoldersToPg(db, accountId, selectable, caps);
+      const back = await syncFoldersToPg(db, sealOf(accountId), selectable, caps);
       expect(back.undeleted).toContain(parent);
     } finally {
       await imapClient.client.mailboxDelete(child);

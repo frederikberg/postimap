@@ -23,6 +23,8 @@ export interface ParsedAttachment {
   filename: string | null;
   contentType: string;
   contentId: string | null;
+  /** A picture inside the text rather than a file to save. */
+  isInline: boolean;
   size: number;
   data: Buffer;
 }
@@ -193,8 +195,21 @@ export async function parseMessage(rawSource: Buffer): Promise<ParsedMessage> {
       filename: att.filename ?? null,
       contentType: att.contentType,
       contentId: att.contentId ?? null,
+      isInline: att.related === true || (att.contentDisposition === "inline" && !!att.contentId),
       size: att.size,
       data: att.content,
     })),
   };
+}
+
+/**
+ * The headers of a raw message alone. They read the same as in {@link parseMessage}, without
+ * decoding attachments that can run to tens of megabytes.
+ */
+export async function parseHeaders(rawSource: Buffer): Promise<ParsedMessage> {
+  const ends = ["\r\n\r\n", "\n\n"].map((blank) => {
+    const at = rawSource.indexOf(blank);
+    return at === -1 ? rawSource.length : at + blank.length;
+  });
+  return parseMessage(rawSource.subarray(0, Math.min(...ends)));
 }

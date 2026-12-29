@@ -10,6 +10,7 @@ import {
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
+import { nameHash, openRows } from "../../setup/sealed-fixtures.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 let ctx: E2EContext;
@@ -55,7 +56,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
         IDLE_FOLDERS: [],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );
@@ -68,7 +69,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
       // finding it later is only possible if the sync cycle re-LISTs.
       const [before] = await ctx.pgSql<{ n: number }[]>`
         SELECT count(*)::int AS n FROM folders
-        WHERE account_id = ${ctx.accountId} AND imap_name = 'Later'
+        WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "Later")}
       `;
       expect(before.n).toBe(0);
 
@@ -97,9 +98,12 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         { timeout: 30_000, interval: 500 },
       );
 
-      const [message] = await ctx.pgSql<{ subject: string }[]>`
-        SELECT subject FROM messages WHERE folder_id = ${folder.id}
-      `;
+      const [message] = await openRows(
+        "messages",
+        ctx.pgSql`
+        SELECT * FROM messages WHERE folder_id = ${folder.id}
+      `,
+      );
       expect(message?.subject).toBe("Arrived in a new folder");
     } finally {
       await accountSync.stop();
@@ -126,7 +130,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
         IDLE_FOLDERS: [],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );
@@ -140,7 +144,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
         async () => {
           const [child] = await ctx.pgSql<{ initial_sync_done: boolean }[]>`
             SELECT initial_sync_done FROM folders
-            WHERE account_id = ${ctx.accountId} AND imap_name = 'Parent/Child'
+            WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "Parent/Child")}
           `;
           if (!child?.initial_sync_done) return null;
           const [row] = await ctx.pgSql<
@@ -157,7 +161,7 @@ describe("E2E: a folder created elsewhere is picked up without restarting the ac
       expect(state.error_count).toBe(0);
       const parents = await ctx.pgSql`
         SELECT 1 FROM folders
-        WHERE account_id = ${ctx.accountId} AND imap_name = 'Parent' AND deleted_at IS NULL
+        WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "Parent")} AND deleted_at IS NULL
       `;
       expect(parents).toHaveLength(0);
     } finally {

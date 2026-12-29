@@ -1,18 +1,20 @@
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
-import { createTransport } from "nodemailer";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import type Mail from "nodemailer/lib/mailer/index.js";
 import type { Subscriber } from "pg-listen";
-import { decryptPassword } from "../crypto.js";
 import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ImapClient } from "../imap/pool.js";
-import { smtpTransportOptions } from "../smtp.js";
+import { type AccountSeal, type SealOf, stoppedByLock } from "../keys/account-seal.js";
+import { parseHeaders } from "../protocol/mime-parser.js";
+import { smtpTransportOptions, transmit } from "../smtp.js";
+import { type Failure, failureOf, type LibraryError, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
-import { computeDelay } from "../util/retry.js";
+import { computeDelay, retryWithBackoff } from "../util/retry.js";
+import type { AccountConnection } from "./account-sync.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
 
 const log = createLogger("outbox");
@@ -23,62 +25,61 @@ const BATCH_SIZE = 5;
 /** How often Sent is searched while the server is given time to file its own copy. */
 const SENT_COPY_POLL_MS = 500;
 
+/** What `outbox.draft` holds. */
+interface Draft {
+  from?: string | null;
+  to?: string[] | null;
+  cc?: string[] | null;
+  bcc?: string[] | null;
+  subject?: string | null;
+  body_text?: string | null;
+  body_html?: string | null;
+  in_reply_to?: string | null;
+  references?: string[] | null;
+  /** IMAP flags and keywords of an `append`. */
+  flags?: string[] | null;
+}
+
+/** What `outbox_attachments.meta` holds. */
+interface AttachmentMeta {
+  filename?: string | null;
+  content_type?: string | null;
+  content_id?: string | null;
+}
+
 interface OutboxRow {
   id: string;
   account_id: string;
   kind: string;
-  from_addr: string | null;
-  to_addrs: unknown;
-  cc_addrs: unknown;
-  bcc_addrs: unknown;
-  subject: string | null;
-  body_text: string | null;
-  body_html: string | null;
-  in_reply_to: string | null;
-  references: string[] | null;
-  status: string;
+  draft: Buffer | null;
+  raw_source: Buffer | null;
   attempts: number;
   max_attempts: number;
-  sent_message_id: string | null;
+  /**
+   * Set just before the mail server is given the end of the message, with the Message-ID it
+   * carries. Until `sent_at` is set as well, whether the server took it is not known.
+   */
+  sent_message_id: Buffer | null;
+  /** When the SMTP server accepted a `send`. */
+  sent_at: Date | null;
   replaces_message_id: string | null;
-  raw_source: Buffer | null;
   target_folder_id: string | null;
-  flags: string[] | null;
   internal_date: Date | null;
 }
 
-/** Header block a Message-ID is ever going to be found in, however large the message is. */
-const HEADER_SCAN_LIMIT = 65_536;
-
-/**
- * The first Message-ID header in a raw message, read directly off the header block rather
- * than through a full MIME parse -- an appended message can carry attachments running to
- * tens of megabytes, and only the first few hundred bytes are ever needed here.
- */
-function extractMessageId(raw: Buffer): string | null {
-  const window = raw.subarray(0, Math.min(raw.length, HEADER_SCAN_LIMIT)).toString("latin1");
-  const headerEnd = window.indexOf("\r\n\r\n");
-  const header = headerEnd === -1 ? window : window.slice(0, headerEnd);
-  const match = header.match(/^Message-ID:[ \t]*(<[^>]+>)/im);
-  return match ? match[1] : null;
+/** The identity a message is found again by, sealed ahead: recording it must not need keys. */
+interface HandOver {
+  messageId: string;
+  sent_message_id: Buffer;
+  sent_msg_key: Buffer;
 }
 
-/**
- * The app writes `to_addrs`/`cc_addrs`/`bcc_addrs` as native jsonb arrays -- this only
- * falls back to parsing a string for defensive robustness against a hand-crafted or
- * legacy row, never as the expected shape.
- */
-function toAddressArray(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string");
-  if (typeof value === "string" && value.length > 0) {
-    try {
-      return toAddressArray(JSON.parse(value));
-    } catch {
-      return [value];
-    }
-  }
-  return [];
-}
+const NOT_CONFIRMED: Failure = {
+  text:
+    "The connection ended before the mail server said whether it took the message. " +
+    "It may have been sent. It was not sent a second time.",
+  errorClass: "unconfirmed",
+};
 
 /**
  * The recipients nodemailer reads no single mailbox from. It leaves those out of the envelope
@@ -129,7 +130,7 @@ export class OutboxProcessor {
     private stallMs: number,
     private sentCopyWaitMs: number,
     private smtpTlsRejectUnauthorized: boolean,
-    private encryptionKey?: string,
+    private seal: SealOf,
   ) {
     this.watchdog = new BatchWatchdog({
       label: "Outbox",
@@ -241,7 +242,7 @@ export class OutboxProcessor {
   /** An append attempted without a usable connection fails -- or, from ImapFlow, silently does nothing. */
   private isReady(accountId: string): boolean {
     try {
-      return this.getImapClient(accountId).isConnected();
+      return this.seal(accountId).available && this.getImapClient(accountId).isConnected();
     } catch {
       return false;
     }
@@ -264,7 +265,7 @@ export class OutboxProcessor {
       SELECT o.account_id, count(*)::int AS waiting, min(o.next_retry_at) AS due_since
       FROM outbox o
       JOIN accounts a ON a.id = o.account_id
-      WHERE a.is_active
+      WHERE a.is_active AND a.state <> 'locked'
         AND o.status IN ('pending', 'failed')
         AND o.next_retry_at <= now() - make_interval(secs => ${stallSeconds})
       GROUP BY o.account_id
@@ -315,7 +316,7 @@ export class OutboxProcessor {
     this.running = true;
     try {
       let total = 0;
-      while (true) {
+      while (this.seal(accountId).available) {
         const processed = await this.processBatch(accountId, new BatchRun());
         if (processed === 0) break;
         total += processed;
@@ -333,10 +334,8 @@ export class OutboxProcessor {
     // for the postimap_events origin field.
     const claimed = await withSyncWriter(this.db, async (trx) => {
       const rows = await sql<OutboxRow>`
-        SELECT id, account_id, kind, from_addr, to_addrs, cc_addrs, bcc_addrs, subject,
-               body_text, body_html, in_reply_to, "references", status, attempts,
-               max_attempts, sent_message_id, replaces_message_id, raw_source,
-               target_folder_id, flags, internal_date
+        SELECT id, account_id, kind, draft, raw_source, attempts, max_attempts, sent_message_id,
+               sent_at, replaces_message_id, target_folder_id, internal_date
         FROM outbox
         WHERE account_id = ${accountId}
           AND status IN ('pending', 'failed')
@@ -372,260 +371,396 @@ export class OutboxProcessor {
     log.debug({ accountId, count: claimed.length }, "Processing outbox batch");
 
     for (const entry of claimed) {
-      if (!this.running || !run.take([entry.id])) break;
+      if (!this.running || !this.seal(accountId).available || !run.take([entry.id])) break;
       await this.processEntry(entry);
       run.done();
     }
+    if (!run.abandoned && run.unstarted.size > 0) await this.releaseClaims([...run.unstarted]);
 
     return claimed.length;
   }
 
+  /**
+   * Keys that went away under an entry are no failure: it goes back with no attempt spent,
+   * and what the row records by then says where to go on.
+   */
   private async processEntry(entry: OutboxRow): Promise<void> {
-    if (entry.kind === "append") {
-      await this.processAppend(entry);
-      return;
+    const seal = this.seal(entry.account_id);
+    const epoch = seal.epoch;
+    try {
+      if (entry.kind === "append") await this.processAppend(seal, entry);
+      else await this.processMessage(seal, entry);
+    } catch (err) {
+      if (stoppedByLock(err, seal, epoch)) {
+        log.info({ entryId: entry.id }, "Account locked, outbox entry put back");
+        await this.releaseClaims([entry.id]);
+        return;
+      }
+      log.error({ err, entryId: entry.id }, "Outbox entry failed");
+      await this.markFailed(seal, entry, failureOf(err));
     }
+  }
 
+  private async processMessage(seal: AccountSeal, entry: OutboxRow): Promise<void> {
+    const draft = seal.openJson<Draft>("outbox.draft", entry.draft as Buffer);
     const account = await this.db
       .selectFrom("accounts")
-      .select(["imap_user", "smtp_host", "smtp_port", "smtp_user", "smtp_password"])
+      .select("connection")
       .where("id", "=", entry.account_id)
-      .executeTakeFirst();
-
-    if (!account) {
-      await this.markDead(entry, "Account no longer exists");
-      return;
-    }
-
-    const attachmentRows = await this.db
-      .selectFrom("outbox_attachments")
-      .select(["filename", "content_type", "data", "content_id"])
-      .where("outbox_id", "=", entry.id)
-      .execute();
-
-    // Reusing a previously-generated Message-ID (set the moment SMTP send succeeded,
-    // see below) makes a retry after a failed APPEND resumable without composing a
-    // different message -- and, combined with the alreadySent check, without resending.
-    const mailOptions: Mail.Options = {
-      from: entry.from_addr ?? account.imap_user,
-      to: emptyToUndefined(toAddressArray(entry.to_addrs)),
-      cc: emptyToUndefined(toAddressArray(entry.cc_addrs)),
-      bcc: emptyToUndefined(toAddressArray(entry.bcc_addrs)),
-      subject: entry.subject ?? undefined,
-      text: entry.body_text ?? undefined,
-      html: entry.body_html ?? undefined,
-      inReplyTo: entry.in_reply_to ?? undefined,
-      references: entry.references ?? undefined,
-      messageId: entry.sent_message_id ?? undefined,
-      // cid set moves the attachment into a multipart/related node with
-      // Content-Disposition: inline, so a body_html reference to "cid:<content_id>"
-      // resolves to it. A row with no content_id composes exactly as before -- an
-      // ordinary attachment.
-      attachments: attachmentRows.map((a) => ({
-        filename: a.filename ?? undefined,
-        contentType: a.content_type ?? undefined,
-        content: a.data ?? Buffer.alloc(0),
-        cid: a.content_id ?? undefined,
-      })),
-    };
-
-    let raw: Buffer;
-    let envelope: { from: string | false; to: string[] };
-    let messageId: string;
-    try {
-      const composed = new MailComposer(mailOptions).compile();
-      raw = await composed.build();
-      envelope = composed.getEnvelope();
-      messageId = composed.messageId();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await this.markDead(entry, `Failed to compose message: ${msg}`);
-      return;
-    }
-
-    const alreadySent = entry.sent_message_id !== null;
-    // Captured here rather than narrowed inline at the transporter below: that use sits
-    // in a second, separate block once the folder lookup comes between them, and the two
-    // blocks share this same guard.
-    let smtp: { host: string; port: number } | null = null;
-
-    if (entry.kind === "send" && !alreadySent) {
-      if (!account.smtp_host || !account.smtp_port) {
-        await this.markDead(entry, "No SMTP settings configured for this account");
-        return;
-      }
-      const unreadable = unreadableRecipients(
-        [entry.to_addrs, entry.cc_addrs, entry.bcc_addrs].flatMap(toAddressArray),
-      );
-      if (unreadable.length > 0) {
-        await this.markDead(entry, `Not a valid recipient address: ${unreadable.join(", ")}`);
-        return;
-      }
-      smtp = { host: account.smtp_host, port: account.smtp_port };
-    }
+      .executeTakeFirstOrThrow();
+    const { imap, smtp } = seal.openJson<AccountConnection>(
+      "account.connection",
+      account.connection,
+    );
 
     // Resolved before the SMTP step, not after it: once the message leaves over SMTP it
     // cannot be un-sent, so a missing Sent/Drafts folder has to dead-letter the entry
     // before that point rather than after -- the alternative is a mail the recipient has
     // and a user told the send failed.
-    const targetSpecialUse = entry.kind === "draft" ? "drafts" : "sent";
-    const folder = await this.db
+    const role = entry.kind === "draft" ? "drafts" : "sent";
+    const target = await this.db
       .selectFrom("folders")
-      .select(["imap_name"])
+      .select("imap_name")
       .where("account_id", "=", entry.account_id)
-      .where("special_use", "=", targetSpecialUse)
+      .where("special_use", "=", role)
       .where("deleted_at", "is", null)
       .executeTakeFirst();
+    const folder = target && seal.openText("folder.imap_name", target.imap_name);
+    const earlierId = seal.openText("message.message_id", entry.sent_message_id);
+
+    // An earlier attempt gave the server the whole message and did not hear back: a restart
+    // or a broken connection in that moment. Sending again could deliver it twice.
+    if (entry.kind === "send" && earlierId !== null && !entry.sent_at) {
+      await this.settleUnconfirmed(seal, entry, draft, folder, earlierId);
+      return;
+    }
 
     if (!folder) {
-      const error = `No ${targetSpecialUse} folder known for this account`;
-      if (alreadySent) {
-        // The message already left over SMTP on an earlier attempt; that cannot be
-        // undone by dead-lettering the entry now, and retrying this row would resend it.
-        // The send itself succeeded, so say so, distinctly from a failed send.
-        await this.markSentWithoutCopy(entry, entry.sent_message_id as string, error);
-      } else {
-        await this.markDead(entry, error);
-      }
+      const failure: Failure = {
+        text: `No ${role} folder known for this account`,
+        errorClass: "not_found",
+      };
+      // The message already left over SMTP on an earlier attempt; that cannot be undone by
+      // dead-lettering the entry now. The send itself succeeded, so say so, distinctly from
+      // a failed send.
+      if (entry.sent_at) await this.markSentWithoutCopy(seal, entry, draft, failure);
+      else await this.markDead(seal, entry, draft, failure);
       return;
     }
 
-    if (entry.kind === "send" && !alreadySent) {
-      // Set above, guarded by the same condition -- the only way to reach this block
-      // without it set is a return already having happened.
-      const { host, port } = smtp as { host: string; port: number };
-      try {
-        const transporter = createTransport(
-          smtpTransportOptions({
-            host,
-            port,
-            user: account.smtp_user,
-            password: account.smtp_user
-              ? decryptPassword(account.smtp_password ?? Buffer.from([0x00]), this.encryptionKey)
-              : "",
-            tlsRejectUnauthorized: this.smtpTlsRejectUnauthorized,
-          }),
-        );
-        await transporter.sendMail({ envelope, raw });
-        transporter.close();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ err, entryId: entry.id }, "SMTP send failed");
-        await this.markFailed(entry, msg);
+    const composed = await this.compose(seal, entry, draft, imap.user, earlierId);
+    if ("text" in composed) {
+      await this.markDead(seal, entry, draft, composed);
+      return;
+    }
+    const { raw, envelope } = composed;
+    const handOver = await this.handOverOf(seal, raw, composed.messageId);
+
+    let justSent = false;
+    if (entry.kind === "send" && !entry.sent_at) {
+      const refusal = this.refusalBeforeSending(smtp, draft);
+      if (refusal) {
+        await this.markDead(seal, entry, draft, refusal);
         return;
       }
-
-      // Durable checkpoint: a crash or APPEND failure from here on must not resend --
-      // the next attempt sees sent_message_id set and skips straight to APPEND, reusing
-      // the same Message-ID so both paths stay consistent. Mutated on the local object
-      // too, so the APPEND failure branch below sees it within this same call.
-      await withSyncWriter(this.db, (trx) =>
-        trx
-          .updateTable("outbox")
-          .set({ sent_message_id: messageId })
-          .where("id", "=", entry.id)
-          .execute(),
-      );
-      entry.sent_message_id = messageId;
+      const { host, port, user, password } = smtp as NonNullable<typeof smtp>;
+      const options = smtpTransportOptions({
+        host,
+        port,
+        user,
+        password,
+        tlsRejectUnauthorized: this.smtpTlsRejectUnauthorized,
+      });
+      try {
+        await transmit(options, { envelope, messageId: handOver.messageId, raw }, () =>
+          this.recordHandOver(entry, handOver),
+        );
+      } catch (err) {
+        const recorded = entry.sent_message_id !== null;
+        if (recorded && (err as LibraryError).responseCode === undefined) {
+          log.warn({ err, entryId: entry.id }, "The server did not confirm a message it was given");
+          await this.settleUnconfirmed(seal, entry, draft, folder, handOver.messageId);
+          return;
+        }
+        // The server said no: nothing left, and the next attempt starts from the beginning.
+        if (recorded) await this.recordHandOver(entry, null);
+        throw err;
+      }
+      justSent = true;
+      await this.recordAccepted(entry);
     }
 
-    try {
-      const client = this.getImapClient(entry.account_id);
-      const filedByServer =
-        entry.kind === "send" &&
-        (await this.sentCopyExists(
-          client,
-          entry.account_id,
-          folder.imap_name,
-          messageId,
-          !alreadySent,
-        ));
-      if (filedByServer) {
+    const client = this.getImapClient(entry.account_id);
+    if (entry.kind === "send") {
+      // A failed look counts as no copy: a duplicate can be cleaned up, a missing Sent copy
+      // cannot.
+      const copy = await this.findCopy(
+        client,
+        entry.account_id,
+        folder,
+        handOver.messageId,
+        justSent ? "just sent" : "earlier",
+      );
+      if (copy === "found") {
         log.info(
-          { entryId: entry.id, folder: folder.imap_name },
+          { entryId: entry.id },
           "Sent folder already holds this message, not appending another copy",
         );
-      } else {
-        const flags = entry.kind === "draft" ? ["\\Seen", "\\Draft"] : ["\\Seen"];
-        const appended = await client.client.append(folder.imap_name, raw, flags);
-        // ImapFlow resolves rather than rejects when the connection is in no state to
-        // append -- mid-reconnect, say -- and then nothing reached the server.
-        if (!appended) throw new Error("IMAP connection not ready, message was not appended");
+        await this.markSent(entry, handOver);
+        return;
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.error({ err, entryId: entry.id }, "IMAP APPEND failed");
-      await this.markFailed(entry, msg);
-      return;
+      await this.append(client, folder, raw, ["\\Seen"]);
+    } else {
+      await this.appendOnce(entry, client, folder, handOver, raw, ["\\Seen", "\\Draft"]);
     }
+    await this.markSent(entry, handOver);
+  }
 
-    await this.markSent(entry, messageId);
+  /** The message as it goes out, or why it cannot be composed. */
+  private async compose(
+    seal: AccountSeal,
+    entry: OutboxRow,
+    draft: Draft,
+    login: string,
+    earlierId: string | null,
+  ): Promise<
+    { raw: Buffer; envelope: { from: string | false; to: string[] }; messageId: string } | Failure
+  > {
+    const attachments = await this.db
+      .selectFrom("outbox_attachments")
+      .select(["meta", "data"])
+      .where("outbox_id", "=", entry.id)
+      .execute();
+
+    const mailOptions: Mail.Options = {
+      from: draft.from ?? login,
+      to: emptyToUndefined(draft.to),
+      cc: emptyToUndefined(draft.cc),
+      bcc: emptyToUndefined(draft.bcc),
+      subject: draft.subject ?? undefined,
+      text: draft.body_text ?? undefined,
+      html: draft.body_html ?? undefined,
+      inReplyTo: draft.in_reply_to ?? undefined,
+      references: draft.references ?? undefined,
+      // The Message-ID of an earlier attempt makes a retry after a failed APPEND the same
+      // message as the one already delivered.
+      messageId: earlierId ?? undefined,
+      attachments: attachments.map((row) => {
+        const meta = seal.openJson<AttachmentMeta>("outbox_attachment.meta", row.meta);
+        return {
+          filename: meta.filename ?? undefined,
+          contentType: meta.content_type ?? undefined,
+          content: seal.open("attachment.data", row.data),
+          // cid set moves the attachment into a multipart/related node with
+          // Content-Disposition: inline, so a body_html reference to "cid:<content_id>"
+          // resolves to it. Without one it composes as an ordinary attachment.
+          cid: meta.content_id ?? undefined,
+        };
+      }),
+    };
+    try {
+      const composed = new MailComposer(mailOptions).compile();
+      const raw = await composed.build();
+      return { raw, envelope: composed.getEnvelope(), messageId: composed.messageId() };
+    } catch (err) {
+      return {
+        text: `Failed to compose message: ${err instanceof Error ? err.message : String(err)}`,
+        errorClass: "internal",
+      };
+    }
+  }
+
+  /** Why a `send` cannot go out at all, however often it is tried. */
+  private refusalBeforeSending(smtp: AccountConnection["smtp"], draft: Draft): Failure | null {
+    if (!smtp?.host || !smtp.port) {
+      return { text: "No SMTP settings configured for this account", errorClass: "not_found" };
+    }
+    const unreadable = unreadableRecipients(
+      [draft.to, draft.cc, draft.bcc].flatMap((list) => list ?? []),
+    );
+    if (unreadable.length > 0) {
+      return {
+        text: `Not a valid recipient address: ${unreadable.join(", ")}`,
+        errorClass: "server_refused",
+      };
+    }
+    return null;
+  }
+
+  /**
+   * What the message will be recognised by once it is mirrored: the same key its row gets
+   * then, worked out from the bytes by the same parser.
+   */
+  private async handOverOf(seal: AccountSeal, raw: Buffer, messageId: string): Promise<HandOver> {
+    const parsed = await parseHeaders(raw);
+    return {
+      messageId,
+      sent_message_id: seal.sealText("message.message_id", messageId),
+      sent_msg_key: seal.msgKey({
+        messageId,
+        from: parsed.from,
+        subject: parsed.subject,
+        receivedAt: parsed.receivedAt,
+        sizeBytes: raw.length,
+      }),
+    };
+  }
+
+  /** Note on the row that the server is about to have the whole message, or that it has not. */
+  private async recordHandOver(entry: OutboxRow, handOver: HandOver | null): Promise<void> {
+    const columns = {
+      sent_message_id: handOver?.sent_message_id ?? null,
+      sent_msg_key: handOver?.sent_msg_key ?? null,
+    };
+    await withSyncWriter(this.db, (trx) =>
+      trx.updateTable("outbox").set(columns).where("id", "=", entry.id).execute(),
+    );
+    entry.sent_message_id = columns.sent_message_id;
+  }
+
+  /**
+   * The server took the message. This is the one write that must not be lost, so a database
+   * that is failing over is asked again for a while; it needs no key.
+   */
+  private async recordAccepted(entry: OutboxRow): Promise<void> {
+    const sentAt = new Date();
+    await retryWithBackoff(
+      () =>
+        withSyncWriter(this.db, (trx) =>
+          trx.updateTable("outbox").set({ sent_at: sentAt }).where("id", "=", entry.id).execute(),
+        ),
+      { maxRetries: 6, baseDelay: 500, maxDelay: 15_000, jitter: false },
+    );
+    entry.sent_at = sentAt;
+  }
+
+  /**
+   * Find out whether a message the server never confirmed was sent. Many servers file what
+   * they accept in Sent, and a copy there is proof. Without one nobody can know: the entry
+   * ends as `unconfirmed`, which tells the person, and is never sent again by itself.
+   */
+  private async settleUnconfirmed(
+    seal: AccountSeal,
+    entry: OutboxRow,
+    draft: Draft,
+    folder: string | undefined,
+    messageId: string,
+  ): Promise<void> {
+    if (folder) {
+      const client = this.getImapClient(entry.account_id);
+      const copy = await this.findCopy(client, entry.account_id, folder, messageId, "unconfirmed");
+      if (copy === "unknown" && entry.attempts + 1 < entry.max_attempts) {
+        throw new OperationError("Could not search the Sent folder", "host_unreachable");
+      }
+      if (copy === "found") {
+        await this.recordAccepted(entry);
+        await this.markSent(entry, null);
+        return;
+      }
+    }
+    await this.markDead(seal, entry, draft, NOT_CONFIRMED);
+  }
+
+  private async append(
+    client: ImapClient,
+    folder: string,
+    raw: Buffer,
+    flags?: string[],
+    internalDate?: Date,
+  ): Promise<void> {
+    const appended = await client.client.append(folder, raw, flags, internalDate);
+    // ImapFlow resolves rather than rejects when the connection is in no state to append --
+    // mid-reconnect, say -- and then nothing reached the server.
+    if (!appended) {
+      throw new OperationError(
+        "IMAP connection not ready, message was not appended",
+        "host_unreachable",
+      );
+    }
+  }
+
+  /**
+   * Append a message that has no SMTP step before it. The row notes the message first, so an
+   * attempt after a restart looks whether the server has it before putting it there twice.
+   */
+  private async appendOnce(
+    entry: OutboxRow,
+    client: ImapClient,
+    folder: string,
+    handOver: HandOver | null,
+    raw: Buffer,
+    flags?: string[],
+    internalDate?: Date,
+  ): Promise<void> {
+    if (handOver && entry.sent_message_id !== null) {
+      const copy = await this.findCopy(
+        client,
+        entry.account_id,
+        folder,
+        handOver.messageId,
+        "earlier",
+      );
+      if (copy === "found") return;
+      if (copy === "unknown") {
+        throw new OperationError("Could not search the target folder", "host_unreachable");
+      }
+    } else if (handOver) {
+      await this.recordHandOver(entry, handOver);
+    }
+    await this.append(client, folder, raw, flags, internalDate);
   }
 
   /**
    * `kind = 'append'`: the row already carries the exact bytes to put on the server, so
-   * there is nothing to compose and nothing to send -- no MailComposer, no SMTP, no
-   * search for a copy the server might have filed itself, none of which apply to a
-   * message that already existed and is only now going back onto the server. A missing
-   * folder fails the same visible way a missing Sent/Drafts folder does for `send`/`draft`.
+   * there is nothing to compose and nothing to send. A missing folder fails the same visible
+   * way a missing Sent/Drafts folder does for `send`/`draft`.
    */
-  private async processAppend(entry: OutboxRow): Promise<void> {
-    if (!entry.raw_source || !entry.target_folder_id) {
-      await this.markDead(entry, "Append entry is missing its message bytes or target folder");
-      return;
-    }
-
-    const folder = await this.db
+  private async processAppend(seal: AccountSeal, entry: OutboxRow): Promise<void> {
+    const draft = seal.openJson<Draft>("outbox.draft", entry.draft) ?? {};
+    const target = await this.db
       .selectFrom("folders")
-      .select(["imap_name"])
+      .select("imap_name")
       .where("id", "=", entry.target_folder_id)
       .where("account_id", "=", entry.account_id)
       .where("deleted_at", "is", null)
       .executeTakeFirst();
-
-    if (!folder) {
-      await this.markDead(entry, "Target folder no longer exists");
+    if (!target) {
+      const failure: Failure = { text: "Target folder no longer exists", errorClass: "not_found" };
+      await this.markDead(seal, entry, draft, failure);
       return;
     }
 
-    const messageId = extractMessageId(entry.raw_source) ?? entry.sent_message_id;
-
-    try {
-      const client = this.getImapClient(entry.account_id);
-      const appended = await client.client.append(
-        folder.imap_name,
-        entry.raw_source,
-        entry.flags ?? undefined,
-        entry.internal_date ?? undefined,
-      );
-      // Same falsy-return case as send/draft: ImapFlow resolves rather than rejects when
-      // the connection is in no state to append, and nothing reached the server.
-      if (!appended) throw new Error("IMAP connection not ready, message was not appended");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      log.error({ err, entryId: entry.id }, "IMAP APPEND failed");
-      await this.markFailed(entry, msg);
-      return;
-    }
-
-    await this.markSent(entry, messageId);
+    const raw = seal.open("message.raw_source", entry.raw_source as Buffer);
+    const { messageId } = await parseHeaders(raw);
+    const handOver = messageId ? await this.handOverOf(seal, raw, messageId) : null;
+    await this.appendOnce(
+      entry,
+      this.getImapClient(entry.account_id),
+      seal.openText("folder.imap_name", target.imap_name),
+      handOver,
+      raw,
+      draft.flags ?? undefined,
+      entry.internal_date ?? undefined,
+    );
+    await this.markSent(entry, handOver);
   }
 
   /**
    * Whether `folder` already holds a message with this Message-ID. Many providers file a
    * copy of everything submitted over SMTP in Sent themselves, and appending another leaves
    * two. Right after a send the server gets up to `sentCopyWaitMs` to file its copy, unless
-   * it was last seen not to; then, as on a retry, the folder is checked once. A failed check
-   * counts as no copy: a duplicate can be cleaned up, a missing Sent copy cannot.
+   * it was last seen not to; otherwise the folder is checked once.
    */
-  private async sentCopyExists(
+  private async findCopy(
     client: ImapClient,
     accountId: string,
     folder: string,
     messageId: string,
-    justSent: boolean,
-  ): Promise<boolean> {
-    const wait = justSent && this.serverFilesSent.get(accountId) !== false;
+    when: "just sent" | "unconfirmed" | "earlier",
+  ): Promise<"found" | "absent" | "unknown"> {
+    const justSent = when === "just sent";
+    const wait =
+      when === "unconfirmed" || (justSent && this.serverFilesSent.get(accountId) !== false);
     const deadline = Date.now() + (wait ? this.sentCopyWaitMs : 0);
 
     while (true) {
@@ -641,36 +776,39 @@ export class OutboxProcessor {
             { header: { "message-id": messageId } },
             { uid: true },
           );
+          if (uids === undefined) return "unknown";
           found = Array.isArray(uids) && uids.length > 0;
         } finally {
           lock.release();
         }
       } catch (err) {
-        log.warn({ err, accountId, folder }, "Could not search Sent for a filed copy, appending");
-        return false;
+        log.warn({ err, accountId }, "Could not search a folder for a filed copy");
+        return "unknown";
       }
 
       if (found) {
         if (justSent) this.serverFilesSent.set(accountId, true);
-        return true;
+        return "found";
       }
       if (Date.now() >= deadline) break;
       await new Promise((resolve) => setTimeout(resolve, SENT_COPY_POLL_MS));
     }
 
     if (justSent) this.serverFilesSent.set(accountId, false);
-    return false;
+    return "absent";
   }
 
-  private async markSent(entry: OutboxRow, messageId: string | null): Promise<void> {
+  private async markSent(entry: OutboxRow, handOver: HandOver | null): Promise<void> {
     await withSyncWriter(this.db, async (trx) => {
       await trx
         .updateTable("outbox")
         .set({
           status: "sent",
-          sent_message_id: messageId,
-          sent_at: entry.kind === "send" ? new Date() : null,
           error: null,
+          error_class: null,
+          ...(handOver && entry.sent_message_id === null
+            ? { sent_message_id: handOver.sent_message_id, sent_msg_key: handOver.sent_msg_key }
+            : {}),
         })
         .where("id", "=", entry.id)
         .execute();
@@ -682,6 +820,30 @@ export class OutboxProcessor {
     });
   }
 
+  /** What a notification about this entry says, sealed. */
+  private notice(seal: AccountSeal, entry: OutboxRow, draft: Draft, failure: Failure) {
+    return {
+      account_id: entry.account_id,
+      outbox_id: entry.id,
+      error: seal.sealText("sync_notification.error", failure.text),
+      error_class: failure.errorClass,
+      detail: seal.sealJson("sync_notification.detail", {
+        attempted: entry.kind,
+        attempts: entry.attempts + 1,
+        subject: draft.subject ?? null,
+        to: draft.to ?? null,
+        message_id: seal.openText("message.message_id", entry.sent_message_id),
+      }),
+    };
+  }
+
+  private errorColumns(seal: AccountSeal, failure: Failure) {
+    return {
+      error: seal.sealText("outbox.error", failure.text),
+      error_class: failure.errorClass,
+    };
+  }
+
   /**
    * Terminal state for a `send` whose SMTP delivery already succeeded but whose Sent
    * copy did not -- a folder that went missing, or an APPEND that never recovers before
@@ -690,15 +852,22 @@ export class OutboxProcessor {
    * notification says exactly what is missing rather than reading as a failed send.
    */
   private async markSentWithoutCopy(
+    seal: AccountSeal,
     entry: OutboxRow,
-    sentMessageId: string,
-    error: string,
+    draft: Draft,
+    failure: Failure,
   ): Promise<void> {
+    const columns = this.errorColumns(seal, failure);
+    const notice = this.notice(seal, entry, draft, failure);
     await withSyncWriter(this.db, async (trx) => {
       await trx
         .updateTable("outbox")
-        .set({ status: "sent", sent_message_id: sentMessageId, sent_at: new Date(), error })
+        .set({ status: "sent", ...columns })
         .where("id", "=", entry.id)
+        .execute();
+      await trx
+        .insertInto("sync_notifications")
+        .values({ ...notice, action: "sent_copy" })
         .execute();
 
       // The send genuinely reached the server, so anything this entry was meant to
@@ -706,29 +875,8 @@ export class OutboxProcessor {
       await this.supersede(trx, entry);
     });
 
-    try {
-      await withSyncWriter(this.db, (trx) =>
-        trx
-          .insertInto("sync_notifications")
-          .values({
-            account_id: entry.account_id,
-            action: "sent_copy",
-            outbox_id: entry.id,
-            error,
-            detail: {
-              attempts: entry.attempts + 1,
-              subject: entry.subject ?? null,
-              to: entry.to_addrs ?? null,
-            },
-          })
-          .execute(),
-      );
-    } catch (err) {
-      log.error({ err, entryId: entry.id }, "Failed to record a sent-without-copy notification");
-    }
-
     log.error(
-      { entryId: entry.id, error },
+      { entryId: entry.id, class: failure.errorClass },
       "Outbox entry sent over SMTP but its Sent-folder copy could not be saved",
     );
   }
@@ -799,18 +947,16 @@ export class OutboxProcessor {
     );
   }
 
-  private async markFailed(entry: OutboxRow, error: string): Promise<void> {
+  private async markFailed(seal: AccountSeal, entry: OutboxRow, failure: Failure): Promise<void> {
+    if (!seal.available) return this.releaseClaims([entry.id]);
     const attempts = entry.attempts + 1;
 
     if (attempts >= entry.max_attempts) {
-      // A `send` whose SMTP delivery already succeeded (checked via sent_message_id,
-      // not entry.kind alone -- a draft's is always null) cannot be retried into `dead`:
-      // the mail already left, and dead-lettering it here reads as a failure it wasn't.
-      if (entry.kind === "send" && entry.sent_message_id !== null) {
-        await this.markSentWithoutCopy(entry, entry.sent_message_id, error);
-      } else {
-        await this.markDead(entry, error);
-      }
+      const draft = seal.openJson<Draft>("outbox.draft", entry.draft) ?? {};
+      // A `send` the SMTP server accepted cannot be retried into `dead`: the mail already
+      // left, and dead-lettering it here reads as a failure it wasn't.
+      if (entry.sent_at) await this.markSentWithoutCopy(seal, entry, draft, failure);
+      else await this.markDead(seal, entry, draft, failure);
       return;
     }
 
@@ -820,54 +966,59 @@ export class OutboxProcessor {
       maxDelay: 300_000,
       jitter: true,
     });
+    const columns = this.errorColumns(seal, failure);
 
     await withSyncWriter(this.db, (trx) =>
       trx
         .updateTable("outbox")
-        .set({ status: "failed", attempts, error, next_retry_at: new Date(Date.now() + delayMs) })
+        .set({
+          status: "failed",
+          attempts,
+          ...columns,
+          next_retry_at: new Date(Date.now() + delayMs),
+        })
         .where("id", "=", entry.id)
         .execute(),
     );
 
-    log.warn({ entryId: entry.id, attempts, error }, "Outbox entry failed, will retry");
+    log.warn(
+      { entryId: entry.id, attempts, class: failure.errorClass },
+      "Outbox entry failed, will retry",
+    );
   }
 
-  private async markDead(entry: OutboxRow, error: string): Promise<void> {
-    await withSyncWriter(this.db, (trx) =>
-      trx
+  /**
+   * Given up on for good. The notification is written with it: a send that never left is the
+   * failure a user most wants told about, and the outbox row alone only says so to whoever
+   * thinks to look at it.
+   */
+  private async markDead(
+    seal: AccountSeal,
+    entry: OutboxRow,
+    draft: Draft,
+    failure: Failure,
+  ): Promise<void> {
+    const columns = this.errorColumns(seal, failure);
+    const notice = this.notice(seal, entry, draft, failure);
+    await withSyncWriter(this.db, async (trx) => {
+      await trx
         .updateTable("outbox")
-        .set({ status: "dead", attempts: entry.attempts + 1, error })
+        .set({ status: "dead", attempts: entry.attempts + 1, ...columns })
         .where("id", "=", entry.id)
-        .execute(),
+        .execute();
+      await trx
+        .insertInto("sync_notifications")
+        .values({ ...notice, action: entry.kind })
+        .execute();
+    });
+
+    log.error(
+      { entryId: entry.id, kind: entry.kind, class: failure.errorClass },
+      "Outbox entry dead-lettered",
     );
-
-    // A send that never left is the failure a user most wants told about, and the outbox
-    // row alone only says so to whoever thinks to look at it.
-    try {
-      await withSyncWriter(this.db, (trx) =>
-        trx
-          .insertInto("sync_notifications")
-          .values({
-            account_id: entry.account_id,
-            action: entry.kind === "draft" ? "draft" : entry.kind === "append" ? "append" : "send",
-            outbox_id: entry.id,
-            error,
-            detail: {
-              attempts: entry.attempts + 1,
-              subject: entry.subject ?? null,
-              to: entry.to_addrs ?? null,
-            },
-          })
-          .execute(),
-      );
-    } catch (err) {
-      log.error({ err, entryId: entry.id }, "Failed to record a dead-lettered send");
-    }
-
-    log.error({ entryId: entry.id, kind: entry.kind, error }, "Outbox entry dead-lettered");
   }
 }
 
-function emptyToUndefined(addrs: string[]): string[] | undefined {
-  return addrs.length > 0 ? addrs : undefined;
+function emptyToUndefined(addrs: string[] | null | undefined): string[] | undefined {
+  return addrs && addrs.length > 0 ? addrs : undefined;
 }

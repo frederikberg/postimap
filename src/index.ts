@@ -1,11 +1,22 @@
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
-import { getDatabaseBounds, getDatabaseSsl, getDatabaseUrl, loadConfig } from "./config.js";
-import { validateEncryptionKey } from "./crypto.js";
+import {
+  getDatabaseBounds,
+  getDatabaseSsl,
+  getDatabaseUrl,
+  loadConfig,
+  type PostImapConfig,
+} from "./config.js";
 import { DavOrchestrator } from "./dav/orchestrator.js";
 import { createDatabase } from "./db/connection.js";
 import { migrateUp } from "./db/migrate.js";
 import { createHealthServer } from "./health.js";
+import { KeeperClient } from "./keys/keeper-client.js";
+import { hardenProcess } from "./keys/native.js";
+import { ResealJob } from "./keys/reseal.js";
+import { secretMemoryAvailable } from "./keys/secret-memory.js";
+import { Tripwire } from "./keys/tripwire.js";
+import { KeyVault } from "./keys/vault.js";
 import { SignInProbeProcessor } from "./probe/processor.js";
 import { Orchestrator } from "./sync/orchestrator.js";
 import { startupRecovery } from "./sync/startup.js";
@@ -30,10 +41,25 @@ const log = createLogger("main");
  */
 const SHUTDOWN_TIMEOUT_MS = 25_000;
 
+/** A mistake in the configuration is the operator's own text, so it may be told in full. */
+function readConfig(): PostImapConfig {
+  try {
+    return loadConfig();
+  } catch (err) {
+    log.fatal(
+      { reason: err instanceof Error ? err.message : String(err) },
+      "Invalid configuration",
+    );
+    process.exit(1);
+  }
+}
+
 async function main(): Promise<void> {
   installProcessGuards();
 
-  const config = loadConfig();
+  // Before anything secret is in memory.
+  const hardened = hardenProcess();
+  const config = readConfig();
 
   // config.yaml is the default; LOG_LEVEL stays available as an emergency override, and
   // since it already seeded the logger's initial level at import time, only apply
@@ -42,13 +68,12 @@ async function main(): Promise<void> {
     setLogLevel(config.logging.level);
   }
 
-  // Validate encryption key at startup if configured
-  if (config.encryption_key) {
-    validateEncryptionKey(config.encryption_key);
-    log.info("Credential encryption enabled (AES-256-GCM)");
-  } else {
-    log.warn("No encryption key configured -- credentials stored as plaintext");
-  }
+  log.info(
+    { hardened, secretMemory: secretMemoryAvailable() },
+    "Keys are held in this process's memory only",
+  );
+  const tripwire = new Tripwire();
+  tripwire.start();
 
   const databaseUrl = getDatabaseUrl(config);
   const ssl = getDatabaseSsl(config);
@@ -67,6 +92,22 @@ async function main(): Promise<void> {
   // Recover any sync_queue entries left in processing state from a previous crash
   await startupRecovery(db);
 
+  const keeper = new KeeperClient({
+    host: config.keeper.host,
+    port: config.keeper.port,
+    gate: config.keeper.gate,
+    secretFile: config.keeper.secret_file,
+    tokenFile: config.keeper.token_file,
+    recipientPort: config.keeper.recipient_port,
+    requestTimeoutMs: config.keeper.request_timeout_seconds * 1_000,
+    patienceMs: config.keeper.patience_seconds * 1_000,
+  });
+  await keeper.listen();
+  const vault = new KeyVault(db, keeper);
+  await vault.start(databaseUrl, config.keeper.poll_seconds * 1_000);
+  const resealJob = new ResealJob(db, vault);
+  resealJob.start();
+
   // Create and start orchestrator
   const orchestrator = new Orchestrator(
     db,
@@ -80,7 +121,6 @@ async function main(): Promise<void> {
       MAX_RETRY_ATTEMPTS: config.sync.max_retry_attempts,
       IMAP_TLS_REJECT_UNAUTHORIZED: config.imap.tls_reject_unauthorized,
       SMTP_TLS_REJECT_UNAUTHORIZED: config.smtp.tls_reject_unauthorized,
-      ENCRYPTION_KEY: config.encryption_key,
       IDLE_FOLDERS: config.sync.idle_folders,
       MAX_MESSAGE_BYTES: config.storage.max_message_bytes,
       FULL_TIER_MAX_SKIP_SECONDS: config.sync.full_tier_max_skip_seconds,
@@ -89,10 +129,12 @@ async function main(): Promise<void> {
         purgeFoldersAfterDays: config.retention.purge_folders_after_days,
         auditDays: config.retention.audit_days,
         notificationsDays: config.retention.notifications_days,
+        journalDays: config.retention.journal_days,
       },
       RETENTION_INTERVAL_HOURS: config.retention.interval_hours,
     },
     databaseUrl,
+    vault,
   );
 
   const davOrchestrator = new DavOrchestrator(
@@ -103,7 +145,6 @@ async function main(): Promise<void> {
       TLS_REJECT_UNAUTHORIZED: config.dav.tls_reject_unauthorized,
       REQUEST_TIMEOUT_SECONDS: config.dav.request_timeout_seconds,
       MULTIGET_CHUNK: config.dav.multiget_chunk,
-      ENCRYPTION_KEY: config.encryption_key,
       OUTBOUND_POLL_SECONDS: config.sync.outbound_poll_seconds,
       RETENTION: {
         purgeDavObjectsAfterDays: config.retention.purge_dav_objects_after_days,
@@ -114,9 +155,10 @@ async function main(): Promise<void> {
       RETENTION_INTERVAL_HOURS: config.retention.interval_hours,
     },
     databaseUrl,
+    vault,
   );
 
-  const probeProcessor = new SignInProbeProcessor(db, databaseUrl, {
+  const probeConfig = {
     TIMEOUT_SECONDS: config.probe.timeout_seconds,
     CONCURRENCY: config.probe.concurrency,
     PER_MINUTE: config.probe.per_minute,
@@ -125,11 +167,17 @@ async function main(): Promise<void> {
     IMAP_TLS_REJECT_UNAUTHORIZED: config.imap.tls_reject_unauthorized,
     SMTP_TLS_REJECT_UNAUTHORIZED: config.smtp.tls_reject_unauthorized,
     DAV_TLS_REJECT_UNAUTHORIZED: config.dav.tls_reject_unauthorized,
-    ENCRYPTION_KEY: config.encryption_key,
-  });
+  };
+  const probeProcessor = new SignInProbeProcessor(db, databaseUrl, probeConfig, keeper);
 
   // Start health server
-  const healthServer = createHealthServer(orchestrator, db, config.health.port, davOrchestrator);
+  const healthServer = createHealthServer(
+    orchestrator,
+    db,
+    config.health.port,
+    davOrchestrator,
+    tripwire,
+  );
 
   // Start sync
   await orchestrator.start();
@@ -143,9 +191,12 @@ async function main(): Promise<void> {
     log.info({ signal }, "Shutting down");
 
     const stopped = await Promise.race([
-      Promise.all([orchestrator.stop(), davOrchestrator.stop(), probeProcessor.stop()]).then(
-        () => true,
-      ),
+      Promise.all([
+        orchestrator.stop(),
+        davOrchestrator.stop(),
+        probeProcessor.stop(),
+        resealJob.stop(),
+      ]).then(() => true),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MS)),
     ]);
     if (!stopped) {
@@ -156,6 +207,9 @@ async function main(): Promise<void> {
     }
 
     healthServer.close();
+    tripwire.stop();
+    await vault.stop();
+    await keeper.close();
     await db.destroy();
     process.exit(0);
   };

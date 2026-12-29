@@ -12,6 +12,7 @@ import {
   testCapabilities,
   testTls,
 } from "../setup/e2e-helpers.js";
+import { sealOf } from "../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -68,7 +69,12 @@ describe("Property: idempotency", () => {
           await syncClient.connect();
 
           try {
-            const inbound = new InboundSync(syncClient, ctx.db, ctx.accountId, testCapabilities);
+            const inbound = new InboundSync(
+              syncClient,
+              ctx.db,
+              sealOf(ctx.accountId),
+              testCapabilities,
+            );
             const firstResult = await inbound.fullSync(ctx.folderId, "INBOX");
             expect(firstResult.errors).toEqual([]);
             expect(firstResult.newMessages).toBe(msgCount);

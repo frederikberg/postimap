@@ -8,6 +8,8 @@ import {
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
+import { withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 /**
  * Forces `selectSyncTier` to pick each tier while running against the same real server
@@ -52,7 +54,7 @@ describe.each(["full", "condstore", "qresync"] satisfies SyncTier[])(
         const sync = new InboundSync(
           ctx.imapClient,
           ctx.db,
-          ctx.accountId,
+          sealOf(ctx.accountId),
           TIER_CAPABILITIES[tier],
         );
 
@@ -85,7 +87,7 @@ describe.each(["full", "condstore", "qresync"] satisfies SyncTier[])(
 
         const rowsAfterNew = await ctx.pgSql`
             SELECT imap_uid FROM messages
-            WHERE folder_id = ${ctx.folderId} AND subject = ${subject} AND expunged_at IS NULL
+            WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)}) AND expunged_at IS NULL
           `;
         expect(rowsAfterNew).toHaveLength(1);
         const targetUid = Number(rowsAfterNew[0].imap_uid);
@@ -139,7 +141,7 @@ describe.each(["full", "condstore", "qresync"] satisfies SyncTier[])(
 
         const finalRows = await ctx.pgSql`
             SELECT is_seen, expunged_at FROM messages
-            WHERE folder_id = ${ctx.folderId} AND subject = ${subject}
+            WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})
           `;
         expect(finalRows).toHaveLength(1);
         expect(finalRows[0].is_seen).toBe(true);

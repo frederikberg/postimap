@@ -20,6 +20,8 @@ import {
 } from "../../setup/dav-e2e-helpers.js";
 import { sampleEvent } from "../../setup/dav-helpers.js";
 import { env, getRadicaleUrl } from "../../setup/env.js";
+import { sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: DavE2EContext;
 let client: DavClient;
@@ -40,7 +42,7 @@ afterAll(async () => {
 });
 
 function makeOutbound(): DavOutboundProcessor {
-  return new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000);
+  return new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000, sealOf);
 }
 
 /**
@@ -71,17 +73,15 @@ async function discoverAndReconcile(): Promise<{
     ...(await discoverCollections(client, homes.calendarHomeUrl, "calendar")),
     ...(await discoverCollections(client, homes.addressbookHomeUrl, "addressbook")),
   ];
-  await reconcileCollections(ctx.db, ctx.davAccountId, discovered);
+  await reconcileCollections(ctx.db, sealOf(ctx.davAccountId), discovered);
   return { calendarHomeUrl: homes.calendarHomeUrl, addressbookHomeUrl: homes.addressbookHomeUrl };
 }
 
 /** A consumer-created calendar, drained so it exists on the server, discovered so it has a tier. */
 async function createCalendar(slug: string): Promise<{ id: string; href: string }> {
-  const [row] = await ctx.pgSql<{ id: string }[]>`
-    INSERT INTO dav_collections (account_id, kind, slug, display_name)
-    VALUES (${ctx.davAccountId}, 'calendar', ${slug}, ${slug})
-    RETURNING id
-  `;
+  const [row] = await ctx.pgSql<
+    { id: string }[]
+  >`INSERT INTO dav_collections ${ctx.pgSql(sealRow("dav_collections", { account_id: ctx.davAccountId, kind: "calendar", slug, display_name: slug }))} RETURNING id`;
   await makeOutbound().drain(ctx.davAccountId);
   await discoverAndReconcile();
   const updated = await ctx.db
@@ -119,11 +119,9 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   });
 
   test("creating a dav_collections row enqueues mkcol, and the calendar appears on the server", async () => {
-    const [row] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_collections (account_id, kind, slug, display_name)
-      VALUES (${ctx.davAccountId}, 'calendar', 'work', 'Work Calendar')
-      RETURNING id
-    `;
+    const [row] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_collections ${ctx.pgSql(sealRow("dav_collections", { account_id: ctx.davAccountId, kind: "calendar", slug: "work", display_name: "Work Calendar" }))} RETURNING id`;
     const collectionId = row.id;
 
     await makeOutbound().drain(ctx.davAccountId);
@@ -155,11 +153,9 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
       .executeTakeFirstOrThrow();
 
     const uid = `e2e-evt-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${collection.id}, ${sampleEvent(uid, "First Version")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "First Version") }))} RETURNING id`;
 
     await makeOutbound().drain(ctx.davAccountId);
 
@@ -272,11 +268,9 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
       .executeTakeFirstOrThrow();
 
     const uid = `e2e-conflict-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${collection.id}, ${sampleEvent(uid, "Local Version")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "Local Version") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
     const created = await ctx.db
       .selectFrom("dav_objects")
@@ -324,11 +318,9 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
       .executeTakeFirstOrThrow();
 
     const uid = `e2e-del-conflict-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${collection.id}, ${sampleEvent(uid, "Before")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "Before") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
     const created = await ctx.db
       .selectFrom("dav_objects")
@@ -412,11 +404,9 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
     const collection = await createCalendar("to-delete");
 
     const uid = `e2e-rmcol-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${collection.id}, ${sampleEvent(uid)})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid) }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
 
     await ctx.pgSql`UPDATE dav_collections SET deleted_at = now() WHERE id = ${collection.id}`;
@@ -445,11 +435,9 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     const dest = await createCalendar("multi-dst");
 
     const uid = `e2e-multi-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${source.id}, ${sampleEvent(uid, "Created then moved")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: source.id, data: sampleEvent(uid, "Created then moved") }))} RETURNING id`;
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${dest.id} WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
@@ -480,11 +468,9 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     const c = await createCalendar("chain-c");
 
     const uid = `e2e-chain-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${a.id}, ${sampleEvent(uid, "Chained")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: a.id, data: sampleEvent(uid, "Chained") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
 
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${b.id} WHERE id = ${obj.id}`;
@@ -509,11 +495,9 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     const dest = await createCalendar("edit-dst");
 
     const uid = `e2e-edit-move-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${source.id}, ${sampleEvent(uid, "Original")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: source.id, data: sampleEvent(uid, "Original") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
 
     await ctx.pgSql`UPDATE dav_objects SET data = ${sampleEvent(uid, "Edited")} WHERE id = ${obj.id}`;
@@ -555,6 +539,7 @@ describe("E2E: DAV account sync -- inbound", () => {
 
     const result = await syncCollectionIncremental(
       ctx.db,
+      sealOf(ctx.davAccountId),
       client,
       await collectionRow(collection.id),
       null,
@@ -606,7 +591,13 @@ describe("E2E: DAV account sync -- inbound", () => {
       .executeTakeFirstOrThrow();
 
     await client.delete(row.href as string);
-    await syncCollectionIncremental(ctx.db, client, await collectionRow(collection.id), null);
+    await syncCollectionIncremental(
+      ctx.db,
+      sealOf(ctx.davAccountId),
+      client,
+      await collectionRow(collection.id),
+      null,
+    );
 
     const after = await ctx.db
       .selectFrom("dav_objects")
@@ -630,7 +621,13 @@ describe("E2E: DAV account sync -- inbound", () => {
       create: true,
     });
 
-    const result = await fullReconcile(ctx.db, client, await collectionRow(collection.id), null);
+    const result = await fullReconcile(
+      ctx.db,
+      sealOf(ctx.davAccountId),
+      client,
+      await collectionRow(collection.id),
+      null,
+    );
     expect(result.upserted).toBeGreaterThanOrEqual(1);
 
     const row = await ctx.db
@@ -656,11 +653,9 @@ describe("E2E: DAV account sync -- inbound", () => {
     }
 
     const uid = `e2e-guard-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${source.id}, ${sampleEvent(uid, "Guarded")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: source.id, data: sampleEvent(uid, "Guarded") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
     const before = await ctx.db
       .selectFrom("dav_objects")
@@ -670,8 +665,20 @@ describe("E2E: DAV account sync -- inbound", () => {
 
     // Queued, not drained: the row says dest, the server says source.
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${dest.id} WHERE id = ${obj.id}`;
-    await fullReconcile(ctx.db, client, await collectionRow(source.id), null);
-    await fullReconcile(ctx.db, client, await collectionRow(dest.id), null);
+    await fullReconcile(
+      ctx.db,
+      sealOf(ctx.davAccountId),
+      client,
+      await collectionRow(source.id),
+      null,
+    );
+    await fullReconcile(
+      ctx.db,
+      sealOf(ctx.davAccountId),
+      client,
+      await collectionRow(dest.id),
+      null,
+    );
 
     const rows = await ctx.db
       .selectFrom("dav_objects")

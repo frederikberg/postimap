@@ -12,6 +12,7 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertDavAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface DavEvent {
@@ -20,8 +21,8 @@ interface DavEvent {
   op: string;
   id: string;
   account_id?: string;
-  collection_id?: string;
-  old_collection_id?: string | null;
+  container_id?: string;
+  old_container_id?: string | null;
   origin?: string;
   changed?: string[];
   backfill?: boolean;
@@ -64,29 +65,28 @@ beforeEach(async () => {
   accountId = randomUUID();
   calendarId = randomUUID();
   otherCalendarId = randomUUID();
-  await pgSql`
-    INSERT INTO dav_accounts (id, name, url, username, password, is_active, state)
-    VALUES (${accountId}, 'dav-events', 'https://dav.example.org/', 'u', ${Buffer.from([0x00])}, true, 'active')
-  `;
+  await insertDavAccount(pgSql, { id: accountId, is_active: true, state: "active" });
   await withSyncWriter(db, (trx) =>
     trx
       .insertInto("dav_collections")
-      .values([
-        {
-          id: calendarId,
-          account_id: accountId,
-          kind: "calendar",
-          href: "https://dav.example.org/u/cal/",
-          slug: "cal",
-        },
-        {
-          id: otherCalendarId,
-          account_id: accountId,
-          kind: "calendar",
-          href: "https://dav.example.org/u/other/",
-          slug: "other",
-        },
-      ])
+      .values(
+        sealRows("dav_collections", [
+          {
+            id: calendarId,
+            account_id: accountId,
+            kind: "calendar",
+            href: "https://dav.example.org/u/cal/",
+            slug: "cal",
+          },
+          {
+            id: otherCalendarId,
+            account_id: accountId,
+            kind: "calendar",
+            href: "https://dav.example.org/u/other/",
+            slug: "other",
+          },
+        ]),
+      )
       .execute(),
   );
 
@@ -110,16 +110,17 @@ async function mirroredObject(collectionId: string, href: string): Promise<strin
   await withSyncWriter(db, (trx) =>
     trx
       .insertInto("dav_objects")
-      .values({
-        id,
-        account_id: accountId,
-        collection_id: collectionId,
-        href,
-        etag: '"e1"',
-        kind: "calendar",
-        data: ICS,
-        uid: href,
-      })
+      .values(
+        sealRow("dav_objects", {
+          id,
+          account_id: accountId,
+          collection_id: collectionId,
+          href,
+          etag: '"e1"',
+          kind: "calendar",
+          data: ICS,
+        }) as never,
+      )
       .execute(),
   );
   return id;
@@ -127,16 +128,15 @@ async function mirroredObject(collectionId: string, href: string): Promise<strin
 
 describe("postimap_events: dav_object", () => {
   test("a consumer INSERT fires insert with origin=app and the collection", async () => {
-    const [row] = await pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${accountId}, ${calendarId}, ${ICS}) RETURNING id
-    `;
+    const [row] = await pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${pgSql(sealRow("dav_objects", { account_id: accountId, collection_id: calendarId, data: ICS }))} RETURNING id`;
     await waitFor(() => eventsOfType("dav_object").length > 0);
     expect(eventsOfType("dav_object")[0]).toMatchObject({
-      v: 1,
+      v: 2,
       op: "insert",
       id: row.id,
-      collection_id: calendarId,
+      container_id: calendarId,
       origin: "app",
     });
   });
@@ -152,24 +152,26 @@ describe("postimap_events: dav_object", () => {
       (trx) =>
         trx
           .insertInto("dav_objects")
-          .values({
-            account_id: accountId,
-            collection_id: calendarId,
-            href: "https://dav.example.org/u/cal/backfilled.ics",
-            kind: "calendar",
-            data: ICS,
-          })
+          .values(
+            sealRow("dav_objects", {
+              account_id: accountId,
+              collection_id: calendarId,
+              href: "https://dav.example.org/u/cal/backfilled.ics",
+              kind: "calendar",
+              data: ICS,
+            }) as never,
+          )
           .execute(),
       { backfill: true },
     );
     // Something unrelated on the same channel, so the absence above is proven rather than
     // a listener that never delivered.
-    await pgSql`UPDATE dav_accounts SET name = 'renamed' WHERE id = ${accountId}`;
+    await pgSql`UPDATE dav_accounts SET is_active = false WHERE id = ${accountId}`;
     await waitFor(() => eventsOfType("dav_account").length > 0);
     expect(eventsOfType("dav_object")).toHaveLength(0);
   });
 
-  test("a move reports changed=[collection_id, etag] and carries old_collection_id", async () => {
+  test("a move reports changed=[collection_id, etag] and carries old_container_id", async () => {
     const objectId = await mirroredObject(calendarId, "https://dav.example.org/u/cal/m.ics");
     await waitFor(() => eventsOfType("dav_object").length > 0);
     events = [];
@@ -178,12 +180,12 @@ describe("postimap_events: dav_object", () => {
     await waitFor(() => eventsOfType("dav_object").length > 0);
     const event = eventsOfType("dav_object")[0];
     expect(event.op).toBe("update");
-    expect(event.collection_id).toBe(otherCalendarId);
-    expect(event.old_collection_id).toBe(calendarId);
+    expect(event.container_id).toBe(otherCalendarId);
+    expect(event.old_container_id).toBe(calendarId);
     expect(event.changed).toEqual(expect.arrayContaining(["collection_id", "etag"]));
   });
 
-  test("an update that is not a move carries old_collection_id as null", async () => {
+  test("an update that is not a move carries old_container_id as null", async () => {
     const objectId = await mirroredObject(calendarId, "https://dav.example.org/u/cal/e.ics");
     await waitFor(() => eventsOfType("dav_object").length > 0);
     events = [];
@@ -192,7 +194,7 @@ describe("postimap_events: dav_object", () => {
     await waitFor(() => eventsOfType("dav_object").length > 0);
     const event = eventsOfType("dav_object")[0];
     expect(event.changed).toEqual(["data"]);
-    expect(event.old_collection_id).toBeNull();
+    expect(event.old_container_id).toBeNull();
   });
 
   test("writing only bookkeeping columns fires no event", async () => {
@@ -207,7 +209,7 @@ describe("postimap_events: dav_object", () => {
         .where("id", "=", objectId)
         .execute(),
     );
-    await pgSql`UPDATE dav_accounts SET name = 'renamed' WHERE id = ${accountId}`;
+    await pgSql`UPDATE dav_accounts SET is_active = false WHERE id = ${accountId}`;
     await waitFor(() => eventsOfType("dav_account").length > 0);
     expect(eventsOfType("dav_object")).toHaveLength(0);
   });
@@ -218,7 +220,7 @@ describe("postimap_events: dav_collection", () => {
     await withSyncWriter(db, (trx) =>
       trx
         .updateTable("dav_collections")
-        .set({ initial_sync_done: true, sync_error: null })
+        .set({ initial_sync_done: true, sync_error: null, sync_error_class: null })
         .where("id", "=", calendarId)
         .execute(),
     );
@@ -227,7 +229,7 @@ describe("postimap_events: dav_collection", () => {
     expect(own).toHaveLength(1);
     expect(own[0]).toMatchObject({
       op: "sync_complete",
-      collection_id: calendarId,
+      container_id: calendarId,
       backfill: true,
     });
   });
@@ -256,7 +258,7 @@ describe("postimap_events: dav_collection", () => {
         .where("id", "=", calendarId)
         .execute(),
     );
-    await pgSql`UPDATE dav_accounts SET name = 'renamed' WHERE id = ${accountId}`;
+    await pgSql`UPDATE dav_accounts SET is_active = false WHERE id = ${accountId}`;
     await waitFor(() => eventsOfType("dav_account").length > 0);
     expect(eventsOfType("dav_collection")).toHaveLength(0);
   });
@@ -265,13 +267,12 @@ describe("postimap_events: dav_collection", () => {
 describe("postimap_events: dav_notification", () => {
   test("an inserted notification fires an event naming the row, the action and the collection", async () => {
     const [row] = await pgSql<{ id: string }[]>`
-      INSERT INTO dav_notifications (account_id, action, collection_id, error)
-      VALUES (${accountId}, 'mkcol', ${calendarId}, 'refused') RETURNING id
+      INSERT INTO dav_notifications ${pgSql(sealRow("dav_notifications", { account_id: accountId, action: "mkcol", collection_id: calendarId, error: "refused" }))} RETURNING id
     `;
     await waitFor(() => eventsOfType("dav_notification").length > 0);
     const event = eventsOfType("dav_notification")[0];
     // The identity column arrives as a JSON number, the same shape as `notification`.
     expect(Number(event.id)).toBe(Number(row.id));
-    expect(event).toMatchObject({ op: "insert", collection_id: calendarId, action: "mkcol" });
+    expect(event).toMatchObject({ op: "insert", container_id: calendarId, action: "mkcol" });
   });
 });

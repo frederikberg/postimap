@@ -13,6 +13,7 @@ import {
   insertMirroredFolder,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow } from "../../setup/sealed-fixtures.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface PostimapEvent {
@@ -39,6 +40,7 @@ const config: RetentionConfig = {
   purgeFoldersAfterDays: 7,
   auditDays: 90,
   notificationsDays: 90,
+  journalDays: 30,
 };
 
 function daysAgo(days: number): Date {
@@ -71,22 +73,13 @@ beforeEach(async () => {
   folderId = randomUUID();
   messageId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${`notify-${randomUUID()}`}, '127.0.0.1', 993, 'test@test.local',
-      ${Buffer.from([0x00, ...Buffer.from("pass")])}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
   await insertMirroredFolder(
     pgSql,
-    (tx) => tx`
-    INSERT INTO folders (id, account_id, imap_name, display_name)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-  `,
+    (tx) =>
+      tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
   );
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-    VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'Notify test')
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "Notify test" }))}`;
 
   events = [];
   subscription = await listenerSql.listen("postimap_events", (payload) => {
@@ -118,12 +111,18 @@ async function insertNotification(
   overrides: { acknowledged_at?: Date | null; created_at?: Date; action?: string } = {},
 ): Promise<string> {
   const rows = await pgSql<{ id: string }[]>`
-    INSERT INTO sync_notifications (account_id, action, message_id, folder_id, error, detail,
-                                    acknowledged_at, created_at)
-    VALUES (${accountId}, ${overrides.action ?? "flag_add"}, ${messageId}, ${folderId},
-            'server said no', ${pgSql.json({ attempted: { flag: "\\Seen" } })},
-            ${overrides.acknowledged_at ?? null}, ${overrides.created_at ?? new Date()})
-    RETURNING id::text AS id
+    INSERT INTO sync_notifications ${pgSql(
+      sealRow("sync_notifications", {
+        account_id: accountId,
+        action: overrides.action ?? "flag_add",
+        message_id: messageId,
+        folder_id: folderId,
+        error: "server said no",
+        detail: { attempted: { flag: "\\Seen" } },
+        acknowledged_at: overrides.acknowledged_at ?? null,
+        created_at: overrides.created_at ?? new Date(),
+      }),
+    )} RETURNING id::text AS id
   `;
   return rows[0].id;
 }
@@ -143,11 +142,11 @@ describe("sync_notifications: the write contract", () => {
     // report the first's abort instead of its own permission error.
     for (const probe of [
       (tx: postgres.TransactionSql) =>
-        tx`UPDATE sync_notifications SET error = 'rewritten' WHERE id = ${id}::bigint`,
+        tx`UPDATE sync_notifications SET error = NULL WHERE id = ${id}::bigint`,
       (tx: postgres.TransactionSql) =>
         tx`UPDATE sync_notifications SET reverted_at = now() WHERE id = ${id}::bigint`,
       (tx: postgres.TransactionSql) =>
-        tx`INSERT INTO sync_notifications (account_id, action) VALUES (${accountId}, 'invented')`,
+        tx`INSERT INTO sync_notifications ${tx(sealRow("sync_notifications", { account_id: accountId, action: "invented" }))}`,
       (tx: postgres.TransactionSql) => tx`DELETE FROM sync_notifications WHERE id = ${id}::bigint`,
     ]) {
       await asAppRole(async (tx) => {

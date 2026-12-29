@@ -3,6 +3,7 @@ import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import type { DavOrchestrator } from "./dav/orchestrator.js";
 import type { Database } from "./db/schema.js";
+import type { Tripwire } from "./keys/tripwire.js";
 import type { Orchestrator } from "./sync/orchestrator.js";
 import { createLogger } from "./util/logger.js";
 
@@ -12,6 +13,8 @@ interface HealthResponse {
   status: "ok" | "not_ready";
   accounts: Record<string, number>;
   dav: { accounts: Record<string, number> };
+  /** Processes seen in the container that this service did not start. */
+  strangers?: number;
 }
 
 export function createHealthServer(
@@ -19,6 +22,7 @@ export function createHealthServer(
   db: Kysely<Database>,
   port: number,
   davOrchestrator?: DavOrchestrator,
+  tripwire?: Tripwire,
 ): http.Server {
   const server = http.createServer((req, res) => {
     const url = req.url ?? "";
@@ -30,7 +34,7 @@ export function createHealthServer(
     }
 
     if (url === "/healthz") {
-      handleHealthz(orchestrator, davOrchestrator, res);
+      handleHealthz(orchestrator, davOrchestrator, tripwire, res);
     } else if (url === "/readyz") {
       handleReadyz(orchestrator, db, davOrchestrator, res).catch((err) => {
         log.error({ err }, "readyz check failed");
@@ -54,6 +58,7 @@ export function createHealthServer(
 function handleHealthz(
   orchestrator: Orchestrator,
   davOrchestrator: DavOrchestrator | undefined,
+  tripwire: Tripwire | undefined,
   res: http.ServerResponse,
 ): void {
   const status = orchestrator.getStatus();
@@ -61,6 +66,7 @@ function handleHealthz(
     status: "ok",
     accounts: status.summary,
     dav: { accounts: davOrchestrator?.getStatus().summary ?? {} },
+    strangers: tripwire?.strangers,
   };
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(body));
@@ -68,7 +74,7 @@ function handleHealthz(
 
 /**
  * Readiness: this process can serve, not "there is work to do". A fresh deployment with
- * zero accounts yet, or every account currently in backoff, is a perfectly ready process
+ * zero accounts yet, or every account currently in backoff or locked, is a perfectly ready process
  * -- pulling it out of the Service's endpoints for that would be wrong for a system whose
  * job is to keep retrying. Per-account sync health belongs in `sync_state`/`dav_accounts`,
  * not here.

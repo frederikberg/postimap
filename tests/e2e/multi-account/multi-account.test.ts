@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { Kysely } from "kysely";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { encryptPassword } from "../../../src/crypto.js";
 import type { Database } from "../../../src/db/schema.js";
 import { ImapClient } from "../../../src/imap/pool.js";
 import { InboundSync } from "../../../src/sync/inbound.js";
@@ -21,6 +20,8 @@ import {
   waitFor,
 } from "../../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../../setup/mailserver-admin.js";
+import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
 
@@ -32,20 +33,21 @@ const createdEmails: string[] = [];
 /** Inserts a bare-bones account row into the shared test schema. */
 async function insertAccount(email: string, password: string, state = "active"): Promise<string> {
   const accountId = randomUUID();
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${email}, ${env.IMAP_HOST}, ${env.IMAP_PORT},
-      ${email}, ${encryptPassword(password)}, true, ${state})
-  `;
+  await insertAccount(pgSql, {
+    id: accountId,
+    is_active: true,
+    state,
+    connection: {
+      imap: { host: env.IMAP_HOST, port: env.IMAP_PORT, user: email, password: password },
+      smtp: null,
+    },
+  });
   return accountId;
 }
 
 async function insertFolder(accountId: string, imapName = "INBOX"): Promise<string> {
   const folderId = randomUUID();
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, ${imapName}, ${imapName}, ${imapName === "INBOX" ? "inbox" : null})
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: imapName, display_name: imapName, special_use: imapName === "INBOX" ? "inbox" : null }))}`;
   return folderId;
 }
 
@@ -62,6 +64,8 @@ const orchestratorConfig = {
     purgeExpungedAfterDays: 30,
     purgeFoldersAfterDays: 7,
     auditDays: 90,
+    notificationsDays: 90,
+    journalDays: 30,
   },
   // Long enough that no test run trips a real purge cycle -- retention itself is covered
   // in tests/integration/pg/retention.test.ts.
@@ -90,7 +94,7 @@ describe("E2E: multi-account", () => {
     createdEmails.push(existingEmail, newEmail);
     const existingAccountId = await insertAccount(existingEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema));
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     try {
       await orchestrator.start();
 
@@ -127,7 +131,7 @@ describe("E2E: multi-account", () => {
     createdEmails.push(testEmail);
     const accountId = await insertAccount(testEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema));
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     try {
       await orchestrator.start();
 
@@ -161,7 +165,7 @@ describe("E2E: multi-account", () => {
     createdEmails.push(email);
     const accountId = await insertAccount(email, env.MAIL_PASSWORD);
 
-    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema));
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     try {
       await orchestrator.start();
       const stateOf = () =>
@@ -243,15 +247,23 @@ describe("E2E: multi-account", () => {
       }
       expect(invalidConnectFailed).toBe(true);
 
-      const validSync = new InboundSync(validImapClient, db, validAccountId, testCapabilities);
+      const validSync = new InboundSync(
+        validImapClient,
+        db,
+        sealOf(validAccountId),
+        testCapabilities,
+      );
       const result = await validSync.fullSync(validFolderId, "INBOX");
 
       expect(result.errors).toEqual([]);
       expect(result.newMessages).toBeGreaterThanOrEqual(1);
 
-      const rows = await pgSql`
-        SELECT subject FROM messages WHERE folder_id = ${validFolderId} AND expunged_at IS NULL
-      `;
+      const rows = await openRows(
+        "messages",
+        pgSql`
+        SELECT * FROM messages WHERE folder_id = ${validFolderId} AND expunged_at IS NULL
+      `,
+      );
       expect(rows.find((r) => r.subject === uniqueSubject)).toBeDefined();
     } finally {
       if (validImapClient.isConnected()) await validImapClient.disconnect();
@@ -312,7 +324,7 @@ describe("E2E: multi-account", () => {
 
       const results = await Promise.all(
         accounts.map((acct) =>
-          new InboundSync(acct.imapClient, db, acct.accountId, testCapabilities).fullSync(
+          new InboundSync(acct.imapClient, db, sealOf(acct.accountId), testCapabilities).fullSync(
             acct.folderId,
             "INBOX",
           ),
@@ -325,10 +337,13 @@ describe("E2E: multi-account", () => {
       }
 
       for (let i = 0; i < NUM_ACCOUNTS; i++) {
-        const rows = await pgSql`
-          SELECT subject, account_id FROM messages
+        const rows = await openRows(
+          "messages",
+          pgSql`
+          SELECT * FROM messages
           WHERE folder_id = ${accounts[i].folderId} AND expunged_at IS NULL
-        `;
+        `,
+        );
 
         for (const row of rows) {
           expect(row.account_id).toBe(accounts[i].accountId);

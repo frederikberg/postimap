@@ -12,6 +12,7 @@ import {
   teardownE2EContext,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { withSubject } from "../../setup/sealed-fixtures.js";
 
 let ctx: E2EContext;
 
@@ -39,7 +40,7 @@ function makeAccountSync(context: E2EContext): AccountSync {
       IDLE_FOLDERS: [],
       FULL_TIER_MAX_SKIP_SECONDS: 0,
     },
-    getDatabaseUrl(context.schema),
+    ctx.vault,
     stubProcessor(),
     stubProcessor(),
   );
@@ -94,7 +95,7 @@ describe("E2E: an account restart does not silently swallow mail that arrived me
     await sub.unlisten();
 
     const [row] = await ctx.pgSql<{ id: string }[]>`
-      SELECT id FROM messages WHERE account_id = ${ctx.accountId} AND subject = ${subject}
+      SELECT id FROM messages WHERE account_id = ${ctx.accountId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})
     `;
     expect(row).toBeDefined();
 

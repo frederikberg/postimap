@@ -48,7 +48,6 @@ const baseConfig: SignInProbeConfig = {
   IMAP_TLS_REJECT_UNAUTHORIZED: false,
   SMTP_TLS_REJECT_UNAUTHORIZED: false,
   DAV_TLS_REJECT_UNAUTHORIZED: true,
-  ENCRYPTION_KEY: undefined,
 };
 
 async function withProcessor<T>(

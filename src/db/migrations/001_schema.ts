@@ -25,7 +25,8 @@ const TYPES = [
   `
     CREATE DOMAIN error_class AS text
       CHECK (VALUE IN ('sign_in_refused', 'host_unreachable', 'tls_failed', 'timeout',
-                       'server_refused', 'not_found', 'conflict', 'too_large', 'internal'))`,
+                       'server_refused', 'not_found', 'conflict', 'too_large', 'unconfirmed',
+                       'internal'))`,
 ];
 
 const TABLES = [
@@ -145,6 +146,15 @@ const TABLES = [
   `CREATE INDEX idx_msg_key ON messages(account_id, msg_key)`,
   `CREATE INDEX idx_msg_message_id ON messages(account_id, message_id_hash) WHERE message_id_hash IS NOT NULL`,
   `CREATE INDEX idx_msg_thread ON messages(account_id, thread_id)`,
+
+  // The messages a renumbered folder held, by fingerprint, until it is mirrored again: what
+  // tells mail copied once more from mail that arrived in the meantime.
+  `
+    CREATE TABLE folder_replays (
+      folder_id  UUID NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+      msg_key    blind_hash NOT NULL,
+      PRIMARY KEY (folder_id, msg_key)
+    )`,
 
   `
     CREATE TABLE attachments (
@@ -624,8 +634,41 @@ const TRIGGER_FUNCTIONS = [
     END
     $$`,
 
-  // A retired key may go once no value names it: the sync service says so for its tables
-  // (resealed_at), and whoever deletes the row vouches for their own.
+  // Whether anything in the mirror still names a seal key: every column of the type
+  // `sealed`, whichever tables have one, and the queue entries, which carry sealed values in
+  // hex. The key id lies in the first bytes of a value, so no value is read in full.
+  `
+    CREATE FUNCTION seal_key_in_use(of_account uuid, of_key bytea) RETURNS boolean
+    LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+    DECLARE
+      item record;
+      found_one boolean;
+    BEGIN
+      FOR item IN
+        SELECT a.attrelid::regclass AS name,
+               string_agg(format('substring(%I FROM 4 FOR 8) = $2', a.attname), ' OR ') AS named,
+               EXISTS (SELECT 1 FROM pg_attribute o
+                       WHERE o.attrelid = a.attrelid AND o.attname = 'account_id') AS by_account
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid AND c.relkind = 'r'
+        WHERE a.atttypid = 'sealed'::regtype AND NOT a.attisdropped
+        GROUP BY a.attrelid
+      LOOP
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE (%s)%s)', item.name, item.named,
+                       CASE WHEN item.by_account THEN ' AND account_id = $1' ELSE ' AND $1 IS NOT NULL' END)
+          INTO found_one USING of_account, of_key;
+        IF found_one THEN RETURN true; END IF;
+      END LOOP;
+      RETURN EXISTS (SELECT 1 FROM sync_queue WHERE account_id = of_account
+                       AND position('a55e01' || encode(of_key, 'hex') IN payload::text) > 0)
+          OR EXISTS (SELECT 1 FROM dav_sync_queue WHERE account_id = of_account
+                       AND position('a55e01' || encode(of_key, 'hex') IN payload::text) > 0);
+    END
+    $$`,
+
+  // A retired key may go once no value names it. The sync service says it has moved its
+  // tables (resealed_at); the check here is what keeps a late write under the old key from
+  // becoming unreadable. Whoever deletes the row vouches for their own tables.
   `
     CREATE FUNCTION account_key_guard() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
     BEGIN
@@ -633,6 +676,9 @@ const TRIGGER_FUNCTIONS = [
          OR EXISTS (SELECT 1 FROM dav_accounts WHERE id = OLD.dav_account_id) THEN
         IF OLD.retired_at IS NULL OR OLD.resealed_at IS NULL THEN
           RAISE EXCEPTION 'key % is still in use', OLD.wrap_id USING ERRCODE = 'check_violation';
+        END IF;
+        IF seal_key_in_use(COALESCE(OLD.account_id, OLD.dav_account_id), OLD.key_id) THEN
+          RAISE EXCEPTION 'values under key % remain', OLD.wrap_id USING ERRCODE = 'check_violation';
         END IF;
       END IF;
       RETURN OLD;

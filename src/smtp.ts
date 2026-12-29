@@ -1,4 +1,5 @@
-import type SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
+import { Readable } from "node:stream";
+import SMTPTransport from "nodemailer/lib/smtp-transport/index.js";
 
 export interface SmtpConnection {
   host: string;
@@ -24,4 +25,37 @@ export function smtpTransportOptions(conn: SmtpConnection): SMTPTransport.Option
     auth: conn.user ? { user: conn.user, pass: conn.password } : undefined,
     tls: { rejectUnauthorized: conn.tlsRejectUnauthorized },
   };
+}
+
+/**
+ * Transmit composed bytes over SMTP.
+ *
+ * `beforeLastByte` runs when the server has accepted sender and recipients and has the whole
+ * message except the line that ends it. A server discards a message whose end it never saw,
+ * so a failure up to and including `beforeLastByte` means nothing was sent; after it, only
+ * the server's answer says whether the message was taken.
+ */
+export function transmit(
+  options: SMTPTransport.Options,
+  message: { envelope: { from: string | false; to: string[] }; messageId: string; raw: Buffer },
+  beforeLastByte: () => Promise<void>,
+): Promise<void> {
+  async function* body() {
+    yield message.raw;
+    await beforeLastByte();
+  }
+  const transport = new SMTPTransport(options);
+  // The transport's own interface, as nodemailer's mailer calls it. The body is handed over
+  // directly because the mailer would read it ahead, before the recipients are accepted.
+  const mail = {
+    data: {},
+    message: {
+      getEnvelope: () => message.envelope,
+      messageId: () => message.messageId,
+      createReadStream: () => Readable.from(body()),
+    },
+  };
+  return new Promise((resolve, reject) => {
+    transport.send(mail as never, (err: Error | null) => (err ? reject(err) : resolve()));
+  });
 }

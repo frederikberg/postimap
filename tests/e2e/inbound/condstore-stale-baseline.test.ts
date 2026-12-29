@@ -10,6 +10,8 @@ import {
   testCapabilities,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 /**
  * Forces the CONDSTORE tier against Dovecot, which also advertises QRESYNC -- only tier
@@ -41,7 +43,7 @@ afterAll(async () => {
  */
 describe("E2E: CONDSTORE modseq baseline survives a connection that stays open across cycles", () => {
   test("a flag change is reported once, not redelivered on every later cycle", async () => {
-    const sync = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, CONDSTORE_ONLY);
+    const sync = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), CONDSTORE_ONLY);
 
     const subject = `Condstore Baseline ${randomUUID().slice(0, 8)}`;
     const rawClient = await connectImap({ user: ctx.testEmail, password: ctx.testPassword });
@@ -66,7 +68,7 @@ describe("E2E: CONDSTORE modseq baseline survives a connection that stays open a
 
     const rows = await ctx.pgSql`
       SELECT imap_uid FROM messages
-      WHERE folder_id = ${ctx.folderId} AND subject = ${subject} AND expunged_at IS NULL
+      WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)}) AND expunged_at IS NULL
     `;
     expect(rows).toHaveLength(1);
     const targetUid = Number(rows[0].imap_uid);

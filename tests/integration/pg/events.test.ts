@@ -12,19 +12,21 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface PostimapEvent {
   v: number;
-  type: "message" | "folder" | "account" | "outbox" | "sync_error";
+  type: "message" | "folder" | "account" | "outbox" | "notification";
   op: string;
   id: string;
   account_id?: string;
-  folder_id?: string;
+  container_id?: string;
   origin?: "sync" | "app";
   changed?: string[];
   backfill?: boolean;
-  old_folder_id?: string;
+  old_container_id?: string;
   message_id?: string;
   action?: string;
   error?: string;
@@ -64,16 +66,9 @@ beforeEach(async () => {
   accountId = randomUUID();
   folderId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'events-test', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
   events = [];
   subscription = await listenerSql.listen("postimap_events", (payload) => {
@@ -96,27 +91,21 @@ function eventsOfType(type: PostimapEvent["type"]): PostimapEvent[] {
 describe("postimap_events: messages", () => {
   test("INSERT fires a message event with origin=app", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'Hello')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "Hello" }))}`;
 
     await waitFor(() => eventsOfType("message").length > 0);
     const event = eventsOfType("message")[0];
-    expect(event.v).toBe(1);
+    expect(event.v).toBe(2);
     expect(event.op).toBe("insert");
     expect(event.id).toBe(messageId);
     expect(event.account_id).toBe(accountId);
-    expect(event.folder_id).toBe(folderId);
+    expect(event.container_id).toBe(folderId);
     expect(event.origin).toBe("app");
   });
 
   test("UPDATE of a watched column reports it in changed[]", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
@@ -128,17 +117,11 @@ describe("postimap_events: messages", () => {
     expect(event.changed).toEqual(["is_seen"]);
   });
 
-  test("a move carries old_folder_id alongside the destination", async () => {
+  test("a move carries old_container_id alongside the destination", async () => {
     const messageId = randomUUID();
     const targetId = randomUUID();
-    await pgSql`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${targetId}, ${accountId}, 'Archive', 'Archive')
-    `;
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: targetId, account_id: accountId, imap_name: "Archive", display_name: "Archive" }))}`;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
@@ -149,16 +132,13 @@ describe("postimap_events: messages", () => {
     await waitFor(() => eventsOfType("message").length > 0);
     const event = eventsOfType("message")[0];
     expect(event.changed).toContain("folder_id");
-    expect(event.folder_id).toBe(targetId);
-    expect(event.old_folder_id).toBe(folderId);
+    expect(event.container_id).toBe(targetId);
+    expect(event.old_container_id).toBe(folderId);
   });
 
-  test("an update that is not a move omits old_folder_id entirely", async () => {
+  test("an update that is not a move omits old_container_id entirely", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
@@ -166,15 +146,12 @@ describe("postimap_events: messages", () => {
 
     await waitFor(() => eventsOfType("message").length > 0);
     // Absent, not null: a flag change should not carry move fields at all.
-    expect(eventsOfType("message")[0]).not.toHaveProperty("old_folder_id");
+    expect(eventsOfType("message")[0]).not.toHaveProperty("old_container_id");
   });
 
   test("UPDATE inside a sync-writer transaction reports origin=sync", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
@@ -189,14 +166,11 @@ describe("postimap_events: messages", () => {
 
   test("UPDATE of only an unwatched column fires no event", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
-    await pgSql`UPDATE messages SET body_text = 'new body' WHERE id = ${messageId}`;
+    await pgSql`UPDATE messages SET size_bytes = 5 WHERE id = ${messageId}`;
 
     // Give NOTIFY a moment to arrive if it were going to.
     await new Promise((r) => setTimeout(r, 300));
@@ -205,10 +179,7 @@ describe("postimap_events: messages", () => {
 
   test("DELETE fires an event with op=delete", async () => {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid) VALUES
-        (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     await waitFor(() => eventsOfType("message").length > 0);
     events = [];
 
@@ -223,10 +194,7 @@ describe("postimap_events: messages", () => {
     await pgSql.begin(async (tx) => {
       await tx`SET LOCAL postimap.writer = 'sync'`;
       await tx`SET LOCAL postimap.backfill = 'on'`;
-      await tx`
-        INSERT INTO messages (id, account_id, folder_id, imap_uid)
-        VALUES (${messageId}, ${accountId}, ${folderId}, '1')
-      `;
+      await tx`INSERT INTO messages ${tx(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     });
 
     await new Promise((r) => setTimeout(r, 300));
@@ -274,10 +242,7 @@ describe("postimap_events: folders", () => {
 describe("postimap_events: accounts", () => {
   test("INSERT fires an account event", async () => {
     const newAccountId = randomUUID();
-    await pgSql`
-      INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password)
-      VALUES (${newAccountId}, 'second-account', '127.0.0.1', 993, 'x@test.local', ${Buffer.from("p")})
-    `;
+    await insertAccount(pgSql, { id: newAccountId });
 
     // A new account_id, so the standard eventsOfType (scoped to the fixture accountId)
     // doesn't apply here -- filter by the freshly inserted id directly.
@@ -294,26 +259,19 @@ describe("postimap_events: accounts", () => {
     expect(eventsOfType("account")[0].changed).toEqual(["is_active"]);
   });
 
-  test("UPDATE imap_user and imap_password report their names, never values", async () => {
-    await pgSql`
-      UPDATE accounts SET imap_user = 'renamed@test.local', imap_password = ${Buffer.from("new-pass")}
-      WHERE id = ${accountId}
-    `;
-    await waitFor(() => eventsOfType("account").length > 0);
-    const event = eventsOfType("account")[0];
-    expect([...(event.changed ?? [])].sort()).toEqual(["imap_password", "imap_user"]);
-    expect(JSON.stringify(event)).not.toContain("new-pass");
-  });
-
-  test("the sync engine rewriting the password format fires no account event", async () => {
+  test("a changed connection is reported by name, and only when the consumer changed it", async () => {
+    const connection = (user: string) =>
+      sealOf(accountId).sealJson("account.connection", { imap: { user }, smtp: null });
     await pgSql.begin(async (tx) => {
       await tx`SET LOCAL postimap.writer = 'sync'`;
-      await tx`UPDATE accounts SET imap_password = ${Buffer.from("rewritten")} WHERE id = ${accountId}`;
+      await tx`UPDATE accounts SET connection = ${connection("a")} WHERE id = ${accountId}`;
     });
-    // A control write that does notify, so the absence above is not just slow delivery.
-    await pgSql`UPDATE accounts SET name = 'control' WHERE id = ${accountId}`;
+    await pgSql`UPDATE accounts SET connection = ${connection("b")} WHERE id = ${accountId}`;
+
     await waitFor(() => eventsOfType("account").length > 0);
-    expect(eventsOfType("account").map((e) => e.changed)).toEqual([["name"]]);
+    expect(eventsOfType("account").map((e) => [e.origin, e.changed])).toEqual([
+      ["app", ["connection"]],
+    ]);
   });
 
   test("state transition made as the sync engine reports origin=sync", async () => {
@@ -331,10 +289,7 @@ describe("postimap_events: accounts", () => {
 describe("postimap_events: outbox", () => {
   test("INSERT fires an outbox event", async () => {
     const outboxId = randomUUID();
-    await pgSql`
-      INSERT INTO outbox (id, account_id, kind, to_addrs, subject)
-      VALUES (${outboxId}, ${accountId}, 'send', '["to@test.local"]', 'Hi')
-    `;
+    await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "send", to_addrs: '["to@test.local"]', subject: "Hi" }))}`;
 
     await waitFor(() => eventsOfType("outbox").length > 0);
     const event = eventsOfType("outbox")[0];
@@ -345,9 +300,7 @@ describe("postimap_events: outbox", () => {
 
   test("UPDATE status reports changed=['status']", async () => {
     const outboxId = randomUUID();
-    await pgSql`
-      INSERT INTO outbox (id, account_id, kind) VALUES (${outboxId}, ${accountId}, 'draft')
-    `;
+    await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "draft" }))}`;
     await waitFor(() => eventsOfType("outbox").length > 0);
     events = [];
 
@@ -361,9 +314,7 @@ describe("postimap_events: outbox", () => {
     // row through pending/processing/sent is not an app action and must not be reported
     // as one, exactly like the message/folder/account triggers.
     const outboxId = randomUUID();
-    await pgSql`
-      INSERT INTO outbox (id, account_id, kind) VALUES (${outboxId}, ${accountId}, 'draft')
-    `;
+    await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "draft" }))}`;
     await waitFor(() => eventsOfType("outbox").length > 0);
     events = [];
 
@@ -377,7 +328,7 @@ describe("postimap_events: outbox", () => {
   });
 });
 
-describe("postimap_events: sync_error", () => {
+describe("postimap_events: a write given up on", () => {
   /** Queue an outbound action the way the messages triggers do, and hand back its id. */
   async function enqueue(messageId: string): Promise<string> {
     const [row] = await pgSql<{ id: string }[]>`
@@ -390,77 +341,17 @@ describe("postimap_events: sync_error", () => {
 
   async function insertMessage(): Promise<string> {
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid)
-      VALUES (${messageId}, ${accountId}, ${folderId}, '1')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     return messageId;
   }
 
-  test("dead-lettering reports the action, the message and the error", async () => {
-    const messageId = await insertMessage();
-    const queueId = await enqueue(messageId);
-    events = [];
-
-    await pgSql`
-      UPDATE sync_queue SET status = 'dead', error = 'server said no' WHERE id = ${queueId}::bigint
-    `;
-
-    await waitFor(() => eventsOfType("sync_error").length > 0);
-    const event = eventsOfType("sync_error")[0];
-    expect(event.v).toBe(1);
-    expect(event.op).toBe("dead");
-    expect(event.id).toBe(queueId);
-    expect(event.message_id).toBe(messageId);
-    expect(event.folder_id).toBe(folderId);
-    expect(event.action).toBe("flag_add");
-    expect(event.error).toBe("server said no");
-  });
-
-  test("a retryable failure is silent -- only the terminal state is an event", async () => {
-    const messageId = await insertMessage();
-    const queueId = await enqueue(messageId);
-    events = [];
-
-    await pgSql`
-      UPDATE sync_queue SET status = 'failed', attempts = 1 WHERE id = ${queueId}::bigint
-    `;
-
-    // Order the assertion behind an event that definitely fires, so "nothing arrived"
-    // is a real observation rather than a race against the notification.
-    await pgSql`UPDATE messages SET is_seen = true WHERE id = ${messageId}`;
-    await waitFor(() => eventsOfType("message").length > 0);
-    expect(eventsOfType("sync_error")).toHaveLength(0);
-  });
-
-  test("dead-lettering by the sync engine reports origin=sync", async () => {
-    // OutboundProcessor.markDead wraps the write in withSyncWriter: giving up on an
-    // operation is PostIMAP's decision, and reporting the consumer as its author would
-    // point a UI at the wrong culprit for a failure the consumer cannot cause.
-    const messageId = await insertMessage();
-    const queueId = await enqueue(messageId);
-    events = [];
-
-    await pgSql.begin(async (tx) => {
-      await tx`SET LOCAL postimap.writer = 'sync'`;
-      await tx`UPDATE sync_queue SET status = 'dead', error = 'gave up' WHERE id = ${queueId}::bigint`;
-    });
-
-    await waitFor(() => eventsOfType("sync_error").length > 0);
-    expect(eventsOfType("sync_error")[0].origin).toBe("sync");
-  });
-
   test("the outbound processor's own dead-lettering carries origin=sync", async () => {
-    // The GUC test above proves the trigger; this proves the call site actually opens
-    // the transaction that sets it. A message with no imap_uid cannot be acted on, so
+    // A message with no imap_uid cannot be acted on, so
     // processEntry abandons it before reaching IMAP and nothing here needs a mail server
     // -- but that is a retry until the attempts run out, so the entry starts on its last
     // one.
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid)
-      VALUES (${messageId}, ${accountId}, ${folderId}, NULL)
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: null }))}`;
     const queueId = await enqueue(messageId);
     await pgSql`
       UPDATE sync_queue SET attempts = max_attempts - 1 WHERE id = ${queueId}::bigint
@@ -477,20 +368,17 @@ describe("postimap_events: sync_error", () => {
       60_000,
       60_000,
       5,
+      sealOf,
     );
     await processor.drain(accountId);
 
-    await waitFor(() => eventsOfType("sync_error").length > 0);
-    const event = eventsOfType("sync_error")[0];
-    expect(event.origin).toBe("sync");
-    expect(event.message_id).toBe(messageId);
-
-    // The durable notification the same dead-lettering writes must say the same thing.
     // Nothing but PostIMAP ever inserts into that table -- there is no consumer INSERT
     // grant -- so an "app" origin here would name the consumer as the author of PostIMAP
     // giving up on its own work.
     await waitFor(() => eventsOfType("notification").length > 0);
-    expect(eventsOfType("notification")[0].origin).toBe("sync");
+    const event = eventsOfType("notification")[0];
+    expect(event.origin).toBe("sync");
+    expect(event.message_id).toBe(messageId);
   });
 
   test("a message with no UID yet is retried rather than abandoned on the first pass", async () => {
@@ -498,10 +386,7 @@ describe("postimap_events: sync_error", () => {
     // not written the server's UID back yet -- transient, not a verdict. Dying on the
     // first pass would drop a write the very next attempt could have made.
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid)
-      VALUES (${messageId}, ${accountId}, ${folderId}, NULL)
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: null }))}`;
     const queueId = await enqueue(messageId);
 
     const processor = new OutboundProcessor(
@@ -514,6 +399,7 @@ describe("postimap_events: sync_error", () => {
       60_000,
       60_000,
       5,
+      sealOf,
     );
     await processor.drain(accountId);
 
@@ -522,26 +408,5 @@ describe("postimap_events: sync_error", () => {
     `;
     expect(row.status).toBe("failed");
     expect(row.attempts).toBe(1);
-  });
-
-  test("a huge error is truncated rather than aborting the write that records it", async () => {
-    // pg_notify raises above 8000 bytes, and it fires inside the UPDATE that marks the
-    // row dead -- an untruncated payload would roll back the dead-lettering itself.
-    const messageId = await insertMessage();
-    const queueId = await enqueue(messageId);
-    events = [];
-
-    const huge = "x".repeat(20_000);
-    await pgSql`
-      UPDATE sync_queue SET status = 'dead', error = ${huge} WHERE id = ${queueId}::bigint
-    `;
-
-    await waitFor(() => eventsOfType("sync_error").length > 0);
-    expect(eventsOfType("sync_error")[0].error).toHaveLength(500);
-
-    const [row] = await pgSql<{ status: string }[]>`
-      SELECT status FROM sync_queue WHERE id = ${queueId}::bigint
-    `;
-    expect(row.status).toBe("dead");
   });
 });

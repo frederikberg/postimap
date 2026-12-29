@@ -52,7 +52,7 @@ describe("health endpoints", () => {
     const status: OrchestratorStatus = {
       running: true,
       accounts: [],
-      summary: { created: 0, syncing: 0, active: 0, error: 0, disabled: 0 },
+      summary: { created: 0, syncing: 0, active: 0, error: 0, locked: 0, disabled: 0 },
     };
     const server = createHealthServer(fakeOrchestrator(status), db, 0);
     const port = await listen(server);
@@ -72,7 +72,7 @@ describe("health endpoints", () => {
     const status: OrchestratorStatus = {
       running: true,
       accounts: [],
-      summary: { created: 0, syncing: 0, active: 0, error: 0, disabled: 0 },
+      summary: { created: 0, syncing: 0, active: 0, error: 0, locked: 0, disabled: 0 },
     };
     const server = createHealthServer(fakeOrchestrator(status), db, 0);
     const port = await listen(server);
@@ -92,7 +92,7 @@ describe("health endpoints", () => {
     const status: OrchestratorStatus = {
       running: false,
       accounts: [],
-      summary: { created: 0, syncing: 0, active: 0, error: 0, disabled: 0 },
+      summary: { created: 0, syncing: 0, active: 0, error: 0, locked: 0, disabled: 0 },
     };
     const server = createHealthServer(fakeOrchestrator(status), db, 0);
     const port = await listen(server);
@@ -113,7 +113,7 @@ describe("health endpoints", () => {
     const status: OrchestratorStatus = {
       running: true,
       accounts: [],
-      summary: { created: 0, syncing: 0, active: 0, error: 0, disabled: 0 },
+      summary: { created: 0, syncing: 0, active: 0, error: 0, locked: 0, disabled: 0 },
     };
     const server = createHealthServer(fakeOrchestrator(status), db, 0);
     const port = await listen(server);

@@ -2,13 +2,23 @@ import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import type { Subscriber } from "pg-listen";
 import { createPgListener } from "../db/listener.js";
-import type { Database } from "../db/schema.js";
+import type { Database, ErrorClass } from "../db/schema.js";
+import { SEALED_PAYLOADS } from "../db/sealed-tables.js";
 import { withSyncWriter } from "../db/writer.js";
+import {
+  type AccountSeal,
+  type Domain,
+  LockedError,
+  type SealOf,
+  stoppedByLock,
+} from "../keys/account-seal.js";
+import { type Failure, failureOf } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay } from "../util/retry.js";
+import type { DiscoveredHomes } from "./account-sync.js";
 import type { CollectionKind, DavClient } from "./client.js";
 import { parseObject, suggestFilename } from "./codec.js";
-import { parsedColumns } from "./collection-sync.js";
+import { contentColumns, hrefColumns, parsedColumns } from "./collection-sync.js";
 
 const log = createLogger("dav-outbound");
 
@@ -28,6 +38,33 @@ interface QueueEntry {
 
 function contentTypeFor(kind: string): string {
   return kind === "calendar" ? "text/calendar; charset=utf-8" : "text/vcard; charset=utf-8";
+}
+
+const NO_COLLECTION_YET: Failure = {
+  text: "Target collection has no href yet",
+  errorClass: "not_found",
+};
+
+/** What a server's refusal by status code amounts to. */
+function refused(what: string, status: number): Failure {
+  const classes: Record<number, ErrorClass> = {
+    401: "sign_in_refused",
+    403: "server_refused",
+    404: "not_found",
+    409: "conflict",
+    412: "conflict",
+    413: "too_large",
+  };
+  return {
+    text: `${what} returned HTTP ${status}`,
+    errorClass: classes[status] ?? "server_refused",
+  };
+}
+
+/** Whether two bodies are the same resource, however the server folds its line ends. */
+function sameBody(a: string, b: string): boolean {
+  const lines = (body: string) => body.replace(/\r\n/g, "\n").trim();
+  return lines(a) === lines(b);
 }
 
 function joinHref(collectionHref: string, name: string): string {
@@ -54,6 +91,7 @@ export class DavOutboundProcessor {
     private databaseUrl: string,
     private getClient: (accountId: string) => DavClient,
     private pollIntervalMs: number,
+    private seal: SealOf,
   ) {}
 
   async start(): Promise<void> {
@@ -133,11 +171,30 @@ export class DavOutboundProcessor {
 
   private scheduleBatch(accountId: string): void {
     if (!this.running) return;
-    if (this.processing.has(accountId)) return;
+    if (this.processing.has(accountId) || !this.isReady(accountId)) return;
     this.processing.add(accountId);
     this.processBatch(accountId)
       .catch((err) => log.error({ err, accountId }, "DAV batch processing failed"))
       .finally(() => this.processing.delete(accountId));
+  }
+
+  /** Without a client or keys an attempt would only spend a retry on an error nobody caused. */
+  private isReady(accountId: string): boolean {
+    try {
+      return this.seal(accountId).available && this.getClient(accountId) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  private async releaseClaims(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.db
+      .updateTable("dav_sync_queue")
+      .set({ status: "pending" })
+      .where("id", "in", ids)
+      .where("status", "=", "processing")
+      .execute();
   }
 
   /** Drains everything pending for an account, for tests and manual triggers. */
@@ -146,7 +203,7 @@ export class DavOutboundProcessor {
     this.running = true;
     try {
       let total = 0;
-      while (true) {
+      while (this.seal(accountId).available) {
         const n = await this.processBatch(accountId);
         if (n === 0) break;
         total += n;
@@ -181,48 +238,64 @@ export class DavOutboundProcessor {
 
     if (claimed.length === 0) return 0;
 
+    const left = claimed.map((entry) => entry.id);
     for (const entry of claimed) {
-      if (!this.running) break;
+      if (!this.running || !this.seal(accountId).available) break;
+      left.shift();
       await this.processEntry(accountId, entry);
     }
+    await this.releaseClaims(left);
     return claimed.length;
   }
 
   private async processEntry(accountId: string, entry: QueueEntry): Promise<void> {
+    const seal = this.seal(accountId);
+    const epoch = seal.epoch;
     try {
       const client = this.getClient(accountId);
       switch (entry.action) {
         case "put":
-          await this.processPut(client, entry);
+          await this.processPut(client, seal, entry);
           break;
         case "move":
-          await this.processMove(client, entry);
+          await this.processMove(client, seal, entry);
           break;
         case "delete":
-          await this.processDelete(client, entry);
+          await this.processDelete(client, seal, entry);
           break;
         case "mkcol":
-          await this.processMkcol(client, entry);
+          await this.processMkcol(client, seal, entry);
           break;
         case "proppatch":
-          await this.processProppatch(client, entry);
+          await this.processProppatch(client, seal, entry);
           break;
         case "rmcol":
-          await this.processRmcol(client, entry);
+          await this.processRmcol(client, seal, entry);
           break;
         default:
-          await this.markDead(entry, `Unknown action: ${entry.action}`);
+          await this.markDead(entry, {
+            text: `Unknown action: ${entry.action}`,
+            errorClass: "internal",
+          });
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      // Keys that went away under an entry are no failure: it goes back with no attempt
+      // spent. Doing it again is safe, since each operation recognises its own result.
+      if (stoppedByLock(err, seal, epoch)) {
+        await this.releaseClaims([entry.id]);
+        return;
+      }
       log.error({ err, entryId: entry.id, action: entry.action }, "DAV outbound operation failed");
-      await this.markFailed(entry, errMsg);
+      await this.markFailed(entry, failureOf(err));
     }
   }
 
-  private async processPut(client: DavClient, entry: QueueEntry): Promise<void> {
+  private async processPut(client: DavClient, seal: AccountSeal, entry: QueueEntry): Promise<void> {
     if (!entry.object_id) {
-      await this.markDead(entry, "put entry carries no object_id");
+      await this.markDead(entry, {
+        text: "put entry carries no object_id",
+        errorClass: "internal",
+      });
       return;
     }
     const object = await this.db
@@ -231,7 +304,7 @@ export class DavOutboundProcessor {
       .where("id", "=", entry.object_id)
       .executeTakeFirst();
     if (!object) {
-      await this.markDead(entry, "Object row is gone");
+      await this.markDead(entry, { text: "Object row is gone", errorClass: "not_found" });
       return;
     }
     if (object.deleted_at) {
@@ -239,61 +312,94 @@ export class DavOutboundProcessor {
       return;
     }
 
-    const collection = await this.getCollection(object.collection_id);
+    const collection = await this.getCollection(seal, object.collection_id);
     if (!collection?.href) {
       // The collection hasn't been created on the server yet (its own mkcol is still
       // pending or retrying) -- this is recoverable, not a failure to give up on.
-      await this.markFailed(entry, "Target collection has no href yet");
+      await this.markFailed(entry, NO_COLLECTION_YET);
       return;
     }
 
     const kind = object.kind as CollectionKind;
-    const parsed = parseObject(object.data, kind);
+    const data = seal.openText("dav_object.data", object.data);
+    const parsed = parseObject(data, kind);
     const creating = !object.href;
-    const targetUrl = object.href ?? joinHref(collection.href, suggestFilename(parsed.uid, kind));
+    const targetUrl =
+      seal.openText("dav_object.href", object.href) ??
+      joinHref(collection.href, suggestFilename(parsed.uid, kind));
+    // Sealed before the request: once the server has the object, recording so must not
+    // depend on the keys still being held.
+    const landed = {
+      ...(object.href ? {} : hrefColumns(seal, targetUrl)),
+      ...parsedColumns(seal, data, parsed),
+    };
+    const targetHash = seal.hash("dav_object.href", targetUrl);
+    const recordLanded = async (etag: string | null) => {
+      await withSyncWriter(this.db, async (trx) => {
+        await claimHref(trx, object.id, object.collection_id, targetHash);
+        await trx
+          .updateTable("dav_objects")
+          .set({ etag, ...landed })
+          .where("id", "=", object.id)
+          .execute();
+      });
+      await this.markCompleted(entry);
+    };
 
-    const result = await client.put(targetUrl, object.data, contentTypeFor(kind), {
+    const result = await client.put(targetUrl, data, contentTypeFor(kind), {
       ifMatch: creating ? undefined : (object.etag ?? undefined),
       create: creating,
     });
 
     if (result.status === 412) {
+      // An earlier attempt may have put exactly this there and been cut off before it was
+      // recorded. That is success, not a conflict.
+      const there = await this.readObject(client, targetUrl, kind);
+      if (there && sameBody(there.data, data)) {
+        await recordLanded(there.etag);
+        return;
+      }
       if (creating) {
         // If-None-Match: * refused -- the server already holds a resource at the href this
         // UID maps to. Nothing of the consumer's exists on the server to revert to.
-        await this.markDead(entry, `An object already exists at ${targetUrl}`);
+        await this.markDead(entry, {
+          text: `An object already exists at ${targetUrl}`,
+          errorClass: "conflict",
+        });
         return;
       }
-      const reverted = await this.revertToServer(client, object.id, targetUrl, kind);
-      await this.recordNotification(
-        entry,
-        "The server had a newer version; your changes were discarded",
-        reverted,
-      );
+      const notification = this.notification(entry, {
+        text: "The server had a newer version; your changes were discarded",
+        errorClass: "conflict",
+      });
+      const reverted = await this.revertToServer(client, seal, object.id, targetUrl, kind);
+      await this.recordNotification(notification, reverted);
       await this.markCompleted(entry);
       return;
     }
     if (!result.ok) {
       if (creating && result.status >= 400 && result.status < 500) {
-        await this.markDead(entry, `Server refused to create the object (HTTP ${result.status})`);
+        await this.markDead(entry, refused("Creating the object", result.status));
         return;
       }
-      await this.markFailed(entry, `PUT returned HTTP ${result.status}`);
+      await this.markFailed(entry, refused("PUT", result.status));
       return;
     }
 
     // sabre omits the ETag on a PUT whose body it rewrote -- re-read it rather than
     // leaving the row believing nothing changed.
-    const etag = result.etag ?? (await client.getEtag(targetUrl));
-    await withSyncWriter(this.db, async (trx) => {
-      await claimHref(trx, object.id, object.collection_id, targetUrl);
-      await trx
-        .updateTable("dav_objects")
-        .set({ href: targetUrl, etag, ...parsedColumns(parsed) })
-        .where("id", "=", object.id)
-        .execute();
-    });
-    await this.markCompleted(entry);
+    await recordLanded(result.etag ?? (await client.getEtag(targetUrl)));
+  }
+
+  /** The server's copy of an object, or null when it cannot be read. */
+  private async readObject(
+    client: DavClient,
+    href: string,
+    kind: CollectionKind,
+  ): Promise<{ data: string; etag: string | null } | null> {
+    const [fresh] = await client.multiget(new URL(".", href).toString(), [href], kind);
+    if (!fresh?.data) return null;
+    return { data: fresh.data, etag: fresh.etag ?? (await client.getEtag(href)) };
   }
 
   /**
@@ -303,32 +409,40 @@ export class DavOutboundProcessor {
    */
   private async revertToServer(
     client: DavClient,
+    seal: AccountSeal,
     objectId: string,
     href: string,
     kind: CollectionKind,
   ): Promise<boolean> {
     try {
-      const [fresh] = await client.multiget(new URL(".", href).toString(), [href], kind);
-      if (!fresh?.data) return false;
-      const data = fresh.data;
-      const etag = fresh.etag ?? (await client.getEtag(href));
+      const fresh = await this.readObject(client, href, kind);
+      if (!fresh) return false;
+      const content = contentColumns(seal, fresh.data, kind);
       await withSyncWriter(this.db, (trx) =>
         trx
           .updateTable("dav_objects")
-          .set({ data, etag, deleted_at: null, ...parsedColumns(parseObject(data, kind)) })
+          .set({ etag: fresh.etag, deleted_at: null, ...content })
           .where("id", "=", objectId)
           .execute(),
       );
       return true;
     } catch (err) {
+      if (err instanceof LockedError) throw err;
       log.warn({ err, objectId }, "Could not re-read the server's copy after a conflict");
       return false;
     }
   }
 
-  private async processMove(client: DavClient, entry: QueueEntry): Promise<void> {
+  private async processMove(
+    client: DavClient,
+    seal: AccountSeal,
+    entry: QueueEntry,
+  ): Promise<void> {
     if (!entry.object_id) {
-      await this.markDead(entry, "move entry carries no object_id");
+      await this.markDead(entry, {
+        text: "move entry carries no object_id",
+        errorClass: "internal",
+      });
       return;
     }
     const object = await this.db
@@ -337,37 +451,41 @@ export class DavOutboundProcessor {
       .where("id", "=", entry.object_id)
       .executeTakeFirst();
     if (!object) {
-      await this.markDead(entry, "Object row is gone");
+      await this.markDead(entry, { text: "Object row is gone", errorClass: "not_found" });
       return;
     }
-    const oldHref = entry.payload.old_href as string | undefined;
+    const oldHref = seal.openHex("dav_object.href", entry.payload.old_href);
     if (!oldHref || object.deleted_at) {
       // Never on the server at the source: the queued put creates it wherever the row
       // points now. A tombstoned row has its delete queued behind this entry.
       await this.markCompleted(entry);
       return;
     }
-    const collection = await this.getCollection(object.collection_id);
+    const collection = await this.getCollection(seal, object.collection_id);
     if (!collection?.href) {
-      await this.markFailed(entry, "Target collection has no href yet");
+      await this.markFailed(entry, NO_COLLECTION_YET);
       return;
     }
 
     const kind = object.kind as CollectionKind;
     const filename = oldHref.split("/").filter(Boolean).pop() ?? "";
     const destUrl = joinHref(collection.href, filename);
+    const destination = hrefColumns(seal, destUrl);
 
     const moveResult = await client.move(oldHref, destUrl);
     if (moveResult.status === 405 || moveResult.status === 501) {
       // Fallback for a server without MOVE: fetch, PUT at the destination, DELETE the source.
       const [fetched] = await client.multiget(new URL(".", oldHref).toString(), [oldHref], kind);
       if (!fetched?.data) {
-        await this.markFailed(entry, "MOVE unsupported and the source object could not be re-read");
+        await this.markFailed(entry, {
+          text: "MOVE unsupported and the source object could not be re-read",
+          errorClass: "server_refused",
+        });
         return;
       }
       const put = await client.put(destUrl, fetched.data, contentTypeFor(kind), { create: true });
       if (!put.ok) {
-        await this.markFailed(entry, `Fallback PUT at destination returned HTTP ${put.status}`);
+        await this.markFailed(entry, refused("Fallback PUT at destination", put.status));
         return;
       }
       await client.delete(oldHref).catch(() => undefined);
@@ -377,6 +495,10 @@ export class DavOutboundProcessor {
       // in which case the server wins and the row is tombstoned.
       const there = await client.getEtag(destUrl);
       if (there === null) {
+        const notification = this.notification(entry, {
+          text: "The object no longer exists on the server",
+          errorClass: "not_found",
+        });
         await withSyncWriter(this.db, (trx) =>
           trx
             .updateTable("dav_objects")
@@ -384,29 +506,33 @@ export class DavOutboundProcessor {
             .where("id", "=", object.id)
             .execute(),
         );
-        await this.recordNotification(entry, "The object no longer exists on the server", true);
+        await this.recordNotification(notification, true);
         await this.markCompleted(entry);
         return;
       }
     } else if (!moveResult.ok) {
-      await this.markFailed(entry, `MOVE returned HTTP ${moveResult.status}`);
+      await this.markFailed(entry, refused("MOVE", moveResult.status));
       return;
     }
 
     const etag = await client.getEtag(destUrl);
     await withSyncWriter(this.db, async (trx) => {
-      await claimHref(trx, object.id, object.collection_id, destUrl);
+      await claimHref(trx, object.id, object.collection_id, destination.href_hash);
       await trx
         .updateTable("dav_objects")
-        .set({ href: destUrl, etag })
+        .set({ ...destination, etag })
         .where("id", "=", object.id)
         .execute();
     });
     await this.markCompleted(entry);
   }
 
-  private async processDelete(client: DavClient, entry: QueueEntry): Promise<void> {
-    const href = entry.payload.href as string | undefined;
+  private async processDelete(
+    client: DavClient,
+    seal: AccountSeal,
+    entry: QueueEntry,
+  ): Promise<void> {
+    const href = seal.openHex("dav_object.href", entry.payload.href);
     if (!href) {
       // Nothing was ever created on the server for this row -- deleting locally is enough.
       await this.markCompleted(entry);
@@ -417,32 +543,45 @@ export class DavOutboundProcessor {
     if (result.status === 412 && entry.object_id) {
       // Changed on the server since the consumer last saw it: the server's version comes
       // back into the row, un-tombstoned, and the consumer is told its delete did not land.
+      const notification = this.notification(entry, {
+        text: "The server had a newer version; the delete was discarded",
+        errorClass: "conflict",
+      });
       const object = await this.db
         .selectFrom("dav_objects")
         .select("kind")
         .where("id", "=", entry.object_id)
         .executeTakeFirst();
       const reverted = object
-        ? await this.revertToServer(client, entry.object_id, href, object.kind as CollectionKind)
+        ? await this.revertToServer(
+            client,
+            seal,
+            entry.object_id,
+            href,
+            object.kind as CollectionKind,
+          )
         : false;
-      await this.recordNotification(
-        entry,
-        "The server had a newer version; the delete was discarded",
-        reverted,
-      );
+      await this.recordNotification(notification, reverted);
       await this.markCompleted(entry);
       return;
     }
     if (!result.ok && result.status !== 404) {
-      await this.markFailed(entry, `DELETE returned HTTP ${result.status}`);
+      await this.markFailed(entry, refused("DELETE", result.status));
       return;
     }
     await this.markCompleted(entry);
   }
 
-  private async processMkcol(client: DavClient, entry: QueueEntry): Promise<void> {
+  private async processMkcol(
+    client: DavClient,
+    seal: AccountSeal,
+    entry: QueueEntry,
+  ): Promise<void> {
     if (!entry.collection_id) {
-      await this.markDead(entry, "mkcol entry carries no collection_id");
+      await this.markDead(entry, {
+        text: "mkcol entry carries no collection_id",
+        errorClass: "internal",
+      });
       return;
     }
     const collection = await this.db
@@ -451,7 +590,7 @@ export class DavOutboundProcessor {
       .where("id", "=", entry.collection_id)
       .executeTakeFirst();
     if (!collection) {
-      await this.markDead(entry, "Collection row is gone");
+      await this.markDead(entry, { text: "Collection row is gone", errorClass: "not_found" });
       return;
     }
     if (collection.href) {
@@ -461,18 +600,31 @@ export class DavOutboundProcessor {
 
     const account = await this.db
       .selectFrom("dav_accounts")
-      .select(["calendar_home_url", "addressbook_home_url"])
+      .select("discovered")
       .where("id", "=", collection.account_id)
       .executeTakeFirst();
+    const homes = seal.openJson<DiscoveredHomes>(
+      "dav_account.discovered",
+      account?.discovered ?? null,
+    );
     const home =
-      collection.kind === "calendar" ? account?.calendar_home_url : account?.addressbook_home_url;
+      collection.kind === "calendar" ? homes?.calendar_home_url : homes?.addressbook_home_url;
     if (!home) {
-      await this.markFailed(entry, "No home collection URL discovered yet for this account");
+      await this.markFailed(entry, {
+        text: "No home collection URL discovered yet for this account",
+        errorClass: "not_found",
+      });
       return;
     }
 
-    const url = joinHref(home, `${collection.slug}/`);
-    const displayName = collection.display_name ?? collection.slug;
+    const slug = seal.openText("dav_collection.slug", collection.slug);
+    const url = joinHref(home, `${slug}/`);
+    const displayName =
+      seal.openText("dav_collection.display_name", collection.display_name) ?? slug;
+    const landed = {
+      href: seal.sealText("dav_collection.href", url),
+      href_hash: seal.hash("dav_collection.href", url),
+    };
     const result =
       collection.kind === "calendar"
         ? await client.mkcalendar(url, displayName)
@@ -483,7 +635,7 @@ export class DavOutboundProcessor {
       // "parent missing" -- only adopt what is actually there.
       const exists = (result.status === 405 || result.status === 409) && (await client.exists(url));
       if (!exists) {
-        await this.markFailed(entry, `Collection create returned HTTP ${result.status}`);
+        await this.markFailed(entry, refused("Collection create", result.status));
         return;
       }
     }
@@ -495,7 +647,7 @@ export class DavOutboundProcessor {
         .selectFrom("dav_collections")
         .select("id")
         .where("account_id", "=", collection.account_id)
-        .where("href", "=", url)
+        .where("href_hash", "=", landed.href_hash)
         .where("deleted_at", "is", null)
         .where("id", "!=", collection.id)
         .executeTakeFirst();
@@ -509,16 +661,23 @@ export class DavOutboundProcessor {
       }
       await trx
         .updateTable("dav_collections")
-        .set({ href: url })
+        .set(landed)
         .where("id", "=", collection.id)
         .execute();
     });
     await this.markCompleted(entry);
   }
 
-  private async processProppatch(client: DavClient, entry: QueueEntry): Promise<void> {
+  private async processProppatch(
+    client: DavClient,
+    seal: AccountSeal,
+    entry: QueueEntry,
+  ): Promise<void> {
     if (!entry.collection_id) {
-      await this.markDead(entry, "proppatch entry carries no collection_id");
+      await this.markDead(entry, {
+        text: "proppatch entry carries no collection_id",
+        errorClass: "internal",
+      });
       return;
     }
     const collection = await this.db
@@ -526,33 +685,38 @@ export class DavOutboundProcessor {
       .select(["href", "kind"])
       .where("id", "=", entry.collection_id)
       .executeTakeFirst();
-    if (!collection?.href) {
-      await this.markFailed(entry, "Collection has no href yet");
+    const href = seal.openText("dav_collection.href", collection?.href ?? null);
+    if (!collection || !href) {
+      await this.markFailed(entry, NO_COLLECTION_YET);
       return;
     }
     // The payload holds what the consumer wrote at the time; the row may since have been
     // refreshed from the server by reconciliation.
-    const result = await client.proppatch(collection.href, collection.kind as CollectionKind, {
-      displayName: entry.payload.display_name as string | null | undefined,
+    const result = await client.proppatch(href, collection.kind as CollectionKind, {
+      displayName: seal.openHex("dav_collection.display_name", entry.payload.display_name),
       color: entry.payload.color as string | null | undefined,
-      description: entry.payload.description as string | null | undefined,
+      description: seal.openHex("dav_collection.description", entry.payload.description),
     });
     if (!result.ok) {
-      await this.markFailed(entry, `PROPPATCH returned HTTP ${result.status}`);
+      await this.markFailed(entry, refused("PROPPATCH", result.status));
       return;
     }
     await this.markCompleted(entry);
   }
 
-  private async processRmcol(client: DavClient, entry: QueueEntry): Promise<void> {
-    const href = entry.payload.href as string | undefined;
+  private async processRmcol(
+    client: DavClient,
+    seal: AccountSeal,
+    entry: QueueEntry,
+  ): Promise<void> {
+    const href = seal.openHex("dav_collection.href", entry.payload.href);
     if (!href) {
       await this.markCompleted(entry);
       return;
     }
     const result = await client.removeCollection(href);
     if (!result.ok && result.status !== 404) {
-      await this.markFailed(entry, `Collection delete returned HTTP ${result.status}`);
+      await this.markFailed(entry, refused("Collection delete", result.status));
       return;
     }
     if (entry.collection_id) {
@@ -571,27 +735,38 @@ export class DavOutboundProcessor {
     await this.markCompleted(entry);
   }
 
-  private async getCollection(collectionId: string): Promise<{ href: string | null } | null> {
+  private async getCollection(
+    seal: AccountSeal,
+    collectionId: string,
+  ): Promise<{ href: string | null } | null> {
     const row = await this.db
       .selectFrom("dav_collections")
       .select("href")
       .where("id", "=", collectionId)
       .executeTakeFirst();
-    return row ?? null;
+    return row ? { href: seal.openText("dav_collection.href", row.href) } : null;
   }
 
   private async markCompleted(entry: QueueEntry): Promise<void> {
     await this.db
       .updateTable("dav_sync_queue")
-      .set({ status: "completed", processed_at: new Date(), error: null })
+      .set({ status: "completed", processed_at: new Date(), error: null, error_class: null })
       .where("id", "=", entry.id)
       .execute();
   }
 
-  private async markFailed(entry: QueueEntry, error: string): Promise<void> {
+  private errorColumns(entry: QueueEntry, failure: Failure) {
+    return {
+      error: this.seal(entry.account_id).sealText("dav_sync_queue.error", failure.text),
+      error_class: failure.errorClass,
+    };
+  }
+
+  private async markFailed(entry: QueueEntry, failure: Failure): Promise<void> {
+    const errorColumns = this.errorColumns(entry, failure);
     const attempts = entry.attempts + 1;
     if (attempts >= entry.max_attempts) {
-      await this.markDead(entry, error);
+      await this.markDead(entry, failure);
       return;
     }
     const delay = computeDelay(attempts, {
@@ -602,74 +777,93 @@ export class DavOutboundProcessor {
     });
     await this.db
       .updateTable("dav_sync_queue")
-      .set({ status: "failed", attempts, error, next_retry_at: new Date(Date.now() + delay) })
+      .set({
+        status: "failed",
+        attempts,
+        ...errorColumns,
+        next_retry_at: new Date(Date.now() + delay),
+      })
       .where("id", "=", entry.id)
       .execute();
   }
 
-  private async markDead(entry: QueueEntry, error: string): Promise<void> {
-    await withSyncWriter(this.db, (trx) =>
-      trx
+  /** Entry, notification and what becomes of the row are one transaction. */
+  private async markDead(entry: QueueEntry, failure: Failure): Promise<void> {
+    const errorColumns = this.errorColumns(entry, failure);
+    const notification = this.notification(entry, failure);
+    await withSyncWriter(this.db, async (trx) => {
+      await trx
         .updateTable("dav_sync_queue")
-        .set({ status: "dead", attempts: entry.attempts + 1, error, processed_at: new Date() })
+        .set({
+          status: "dead",
+          attempts: entry.attempts + 1,
+          ...errorColumns,
+          processed_at: new Date(),
+        })
         .where("id", "=", entry.id)
-        .execute(),
-    );
+        .execute();
 
-    // A create that never reached the server has nothing to revert to on the server side
-    // -- tombstone the row so reconciliation does not carry an href-less object forever.
-    if (entry.action === "put" && entry.object_id) {
-      const object = await this.db
-        .selectFrom("dav_objects")
-        .select("href")
-        .where("id", "=", entry.object_id)
-        .executeTakeFirst();
-      if (object && !object.href) {
-        await withSyncWriter(this.db, (trx) =>
-          trx
-            .updateTable("dav_objects")
-            .set({ deleted_at: new Date() })
-            .where("id", "=", entry.object_id as string)
-            .execute(),
-        );
+      // A create that never reached the server has nothing to revert to on the server side
+      // -- tombstone the row so reconciliation does not carry an href-less object forever.
+      if (entry.action === "put" && entry.object_id) {
+        await trx
+          .updateTable("dav_objects")
+          .set({ deleted_at: new Date() })
+          .where("id", "=", entry.object_id)
+          .where("href", "is", null)
+          .execute();
       }
-    }
-
-    await this.recordNotification(entry, error, false);
+      await trx.insertInto("dav_notifications").values(notification).execute();
+    });
     log.error(
-      { entryId: entry.id, action: entry.action, error },
+      { entryId: entry.id, action: entry.action, class: failure.errorClass },
       "DAV outbound entry dead-lettered",
     );
   }
 
+  /** Sealed before what it reports is done, so that the keys going away cannot swallow it. */
+  private notification(entry: QueueEntry, failure: Failure) {
+    const seal = this.seal(entry.account_id);
+    return {
+      account_id: entry.account_id,
+      action: entry.action,
+      collection_id: sql<string>`(SELECT id FROM dav_collections WHERE id = ${entry.collection_id}::uuid)`,
+      object_id: sql<string>`(SELECT id FROM dav_objects WHERE id = ${entry.object_id}::uuid)`,
+      error: seal.sealText("dav_notification.error", failure.text),
+      error_class: failure.errorClass,
+      detail: seal.sealJson("dav_notification.detail", {
+        attempted: attempted(seal, entry),
+        attempts: entry.attempts + 1,
+      }),
+    };
+  }
+
   private async recordNotification(
-    entry: QueueEntry,
-    error: string,
+    notification: ReturnType<DavOutboundProcessor["notification"]>,
     reverted: boolean,
   ): Promise<void> {
-    try {
-      await withSyncWriter(this.db, (trx) =>
-        trx
-          .insertInto("dav_notifications")
-          .values({
-            account_id: entry.account_id,
-            action: entry.action,
-            collection_id: entry.collection_id,
-            object_id: entry.object_id,
-            error,
-            detail: { attempted: entry.payload, attempts: entry.attempts + 1 },
-            reverted_at: reverted ? new Date() : null,
-          })
-          .execute(),
-      );
-    } catch (err) {
-      log.error({ err, entryId: entry.id }, "Failed to record a DAV notification");
-    }
+    await withSyncWriter(this.db, (trx) =>
+      trx
+        .insertInto("dav_notifications")
+        .values({ ...notification, reverted_at: reverted ? new Date() : null })
+        .execute(),
+    );
   }
 }
 
+/** An entry's payload with its sealed parts opened. */
+function attempted(seal: AccountSeal, entry: QueueEntry): Record<string, unknown> {
+  const domains: Record<string, Domain> = SEALED_PAYLOADS.dav_sync_queue(entry.action);
+  return Object.fromEntries(
+    Object.entries(entry.payload).map(([name, value]) => [
+      name,
+      name in domains ? seal.openHex(domains[name], value) : value,
+    ]),
+  );
+}
+
 /**
- * Remove any other row already holding `(collection_id, href)` -- an inbound sync that ran
+ * Remove any other row already holding `(collection_id, href_hash)` -- an inbound sync that ran
  * between the server accepting a write and this write-back mirrors the same resource as a
  * second row, and the partial unique index would otherwise refuse the write-back forever.
  */
@@ -677,12 +871,12 @@ async function claimHref(
   trx: Kysely<Database>,
   objectId: string,
   collectionId: string,
-  href: string,
+  hrefHash: Buffer,
 ): Promise<void> {
   await trx
     .deleteFrom("dav_objects")
     .where("collection_id", "=", collectionId)
-    .where("href", "=", href)
+    .where("href_hash", "=", hrefHash)
     .where("id", "!=", objectId)
     .execute();
 }

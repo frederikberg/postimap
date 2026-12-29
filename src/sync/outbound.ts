@@ -6,12 +6,14 @@ import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ServerCapabilities } from "../imap/capabilities.js";
 import type { ImapClient } from "../imap/pool.js";
+import { type AccountSeal, LockedError, type SealOf, stoppedByLock } from "../keys/account-seal.js";
 import { deleteMessages } from "../protocol/delete-handler.js";
 import { syncFlagsToImap } from "../protocol/flag-sync.js";
 import { createFolder, deleteFolder } from "../protocol/folder-ops.js";
 import { updateFlags } from "../protocol/message-sync.js";
 import { moveMessages } from "../protocol/move-handler.js";
 import { settleMovedUids } from "../protocol/moved-uid.js";
+import { type Failure, failureOf } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay } from "../util/retry.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
@@ -29,6 +31,12 @@ const log = createLogger("outbound-sync");
  */
 const DEFAULT_BATCH_SIZE = 500;
 
+const UNKNOWN_FOLDER: Failure = {
+  text: "Cannot resolve folder IMAP name",
+  errorClass: "not_found",
+};
+const REFUSED: Failure = { text: "IMAP operation returned false", errorClass: "server_refused" };
+
 /** Represents a sync_queue row with joined message data */
 interface QueueEntry {
   id: string;
@@ -40,7 +48,6 @@ interface QueueEntry {
   status: string;
   attempts: number;
   max_attempts: number;
-  error: string | null;
   created_at: Date;
   processed_at: Date | null;
   next_retry_at: Date;
@@ -75,6 +82,12 @@ function compareQueueOrder(a: QueueEntry, b: QueueEntry): number {
   const aId = BigInt(a.id);
   const bId = BigInt(b.id);
   return aId < bId ? -1 : aId > bId ? 1 : 0;
+}
+
+/** What a flag entry sets: a standard flag by its name, a keyword by its hash. */
+function flagKey(entry: QueueEntry): string {
+  const { flag, keyword_hash } = entry.payload as { flag?: string; keyword_hash?: string };
+  return flag ?? keyword_hash ?? "";
 }
 
 export interface CoalesceResult {
@@ -141,8 +154,7 @@ export function coalesce(entries: QueueEntry[]): CoalesceResult {
     // For flag changes: group by flag name, keep only the last action per flag
     const lastByFlag = new Map<string, QueueEntry>();
     for (const entry of flagEntries) {
-      const flag = (entry.payload as { flag?: string }).flag ?? "";
-      lastByFlag.set(flag, entry);
+      lastByFlag.set(flagKey(entry), entry);
     }
 
     const effectiveFlags = new Set([...lastByFlag.values()].map((e) => e.id));
@@ -255,6 +267,7 @@ export class OutboundProcessor {
     private pollIntervalMs: number,
     stallMs: number,
     _maxRetryAttempts: number,
+    private seal: SealOf,
     private batchSize: number = DEFAULT_BATCH_SIZE,
   ) {
     this.watchdog = new BatchWatchdog({
@@ -375,7 +388,7 @@ export class OutboundProcessor {
 
   private isReady(accountId: string): boolean {
     try {
-      return this.getImapClient(accountId).isConnected();
+      return this.seal(accountId).available && this.getImapClient(accountId).isConnected();
     } catch {
       return false;
     }
@@ -397,7 +410,7 @@ export class OutboundProcessor {
              min(coalesce(q.next_retry_at, q.created_at)) AS due_since
       FROM sync_queue q
       JOIN accounts a ON a.id = q.account_id
-      WHERE a.is_active
+      WHERE a.is_active AND a.state <> 'locked'
         AND q.status IN ('pending', 'failed')
         AND coalesce(q.next_retry_at, q.created_at) <= now() - make_interval(secs => ${stallSeconds})
       GROUP BY q.account_id
@@ -418,7 +431,7 @@ export class OutboundProcessor {
    */
   private async drainAccount(accountId: string, run: BatchRun): Promise<number> {
     let total = 0;
-    while (this.running && !run.abandoned) {
+    while (this.running && !run.abandoned && this.seal(accountId).available) {
       const processed = await this.processBatch(accountId, run);
       if (processed === 0) break;
       total += processed;
@@ -456,7 +469,7 @@ export class OutboundProcessor {
         SELECT sq.id, sq.account_id, sq.message_id,
                COALESCE(sq.folder_id, m.folder_id) AS folder_id,
                sq.action, sq.payload, sq.status, sq.attempts, sq.max_attempts,
-               sq.error, sq.created_at, sq.processed_at, sq.next_retry_at,
+               sq.created_at, sq.processed_at, sq.next_retry_at,
                m.imap_uid, m.modseq
         FROM sync_queue sq
         LEFT JOIN messages m ON sq.message_id = m.id
@@ -515,7 +528,7 @@ export class OutboundProcessor {
     const messageEntries = effective.filter((e) => !OutboundProcessor.isFolderAction(e.action));
 
     for (const entry of folderEntries) {
-      if (!this.running || !run.take([entry.id])) break;
+      if (!this.mayGoOn(accountId) || !run.take([entry.id])) break;
       await this.processFolderEntry(accountId, entry);
       run.done();
     }
@@ -524,7 +537,38 @@ export class OutboundProcessor {
       await this.processMessageEntries(accountId, messageEntries, run);
     }
 
+    // What the batch did not get to, because the account was locked or stopped, goes back
+    // as it was.
+    if (!run.abandoned && run.unstarted.size > 0) {
+      await this.releaseClaims([...run.unstarted]);
+    }
+
     return claimed.length;
+  }
+
+  private mayGoOn(accountId: string): boolean {
+    return this.running && this.seal(accountId).available;
+  }
+
+  /**
+   * Settle entries whose operation threw. Keys that went away under it are no failure: the
+   * entries go back with no attempt spent. Doing one of them again is safe -- a flag or a
+   * delete applied twice is the same state, and a move the server already made is
+   * recognised by its Message-ID.
+   */
+  private async settleThrown(
+    seal: AccountSeal,
+    epoch: number,
+    entries: QueueEntry[],
+    err: unknown,
+  ): Promise<void> {
+    if (stoppedByLock(err, seal, epoch)) {
+      await this.releaseClaims(entries.map((entry) => entry.id));
+      return;
+    }
+    const { account_id: accountId, action } = entries[0];
+    log.error({ err, accountId, action, count: entries.length }, "IMAP operation failed");
+    for (const entry of entries) await this.markFailed(entry, failureOf(err));
   }
 
   /** True for actions that operate on a mailbox rather than on a message. */
@@ -558,7 +602,10 @@ export class OutboundProcessor {
         log.warn({ accountId }, "No capabilities found, skipping batch");
         if (!run.take(moveResolved.map((r) => r.entry.id))) return;
         for (const { entry } of moveResolved) {
-          await this.markFailed(entry, "No server capabilities cached");
+          await this.markFailed(entry, {
+            text: "No server capabilities cached",
+            errorClass: "internal",
+          });
         }
         run.done();
       } else {
@@ -577,7 +624,10 @@ export class OutboundProcessor {
         log.warn({ accountId }, "No capabilities found, skipping batch");
         if (!run.take(otherResolved.map((r) => r.entry.id))) return;
         for (const { entry } of otherResolved) {
-          await this.markFailed(entry, "No server capabilities cached");
+          await this.markFailed(entry, {
+            text: "No server capabilities cached",
+            errorClass: "internal",
+          });
         }
         run.done();
       } else {
@@ -618,9 +668,12 @@ export class OutboundProcessor {
         );
         if (!run.take([entry.id])) return resolved;
         if (recoverable) {
-          await this.markFailed(entry, target.unresolved);
+          await this.markFailed(entry, { text: target.unresolved, errorClass: "internal" });
         } else {
-          await this.markDead(entry, `${target.unresolved} (message row is gone)`);
+          await this.markDead(entry, {
+            text: `${target.unresolved} (message row is gone)`,
+            errorClass: "not_found",
+          });
         }
         run.done();
         continue;
@@ -657,7 +710,7 @@ export class OutboundProcessor {
     );
 
     for (const group of groups.values()) {
-      if (!this.running || !run.take(group.map((r) => r.entry.id))) return;
+      if (!this.mayGoOn(accountId) || !run.take(group.map((r) => r.entry.id))) return;
       await this.processMoveGroup(accountId, group, capabilities);
       run.done();
     }
@@ -669,26 +722,20 @@ export class OutboundProcessor {
     group: ResolvedEntry[],
     capabilities: ServerCapabilities,
   ): Promise<void> {
+    const seal = this.seal(accountId);
+    const epoch = seal.epoch;
     const { sourceFolderId, targetFolderId } = group[0].target;
-    const sourceFolderName = await this.getFolderImapName(sourceFolderId);
-    if (!sourceFolderName) {
-      for (const { entry } of group)
-        await this.markFailed(entry, "Cannot resolve folder IMAP name");
-      return;
-    }
-    const toFolderName = targetFolderId ? await this.getFolderImapName(targetFolderId) : null;
-    if (!toFolderName) {
-      for (const { entry } of group) {
-        await this.markFailed(entry, "Cannot resolve target folder IMAP name");
-      }
-      return;
-    }
-
     const uids = group.map((g) => g.target.sourceUid);
 
+    // Everything inside the try: a connection or the keys gone mid-batch settle the group
+    // rather than escaping and leaving every entry in it claimed until restart.
     try {
-      // Inside the try: a connection gone mid-batch fails the group rather than escaping and
-      // leaving every entry in it claimed until restart.
+      const sourceFolderName = await this.getFolderImapName(sourceFolderId);
+      const toFolderName = targetFolderId ? await this.getFolderImapName(targetFolderId) : null;
+      if (!sourceFolderName || !toFolderName) {
+        for (const { entry } of group) await this.markFailed(entry, UNKNOWN_FOLDER);
+        return;
+      }
       const client = this.getImapClient(accountId);
       let result: Awaited<ReturnType<typeof moveMessages>>;
       const lock = await client.getMailboxLock(sourceFolderName);
@@ -700,7 +747,7 @@ export class OutboundProcessor {
 
       if (!result.success) {
         for (const { entry } of group) {
-          await this.markFailed(entry, "IMAP operation returned false");
+          await this.markFailed(entry, REFUSED);
         }
         return;
       }
@@ -737,9 +784,12 @@ export class OutboundProcessor {
         await this.reconcileVanishedMove(accountId, entry, toFolderName);
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, accountId, action: "move", count: group.length }, "IMAP operation failed");
-      for (const { entry } of group) await this.markFailed(entry, errMsg);
+      await this.settleThrown(
+        seal,
+        epoch,
+        group.map((g) => g.entry),
+        err,
+      );
     }
   }
 
@@ -754,19 +804,19 @@ export class OutboundProcessor {
     );
     const deleteEntries = resolved.filter((r) => r.entry.action === "delete");
 
-    const flagGroups = groupBy(flagEntries, (r) => {
-      const flag = (r.entry.payload as { flag?: string }).flag ?? "";
-      return `${r.target.sourceFolderId}|${r.entry.action}|${flag}`;
-    });
+    const flagGroups = groupBy(
+      flagEntries,
+      (r) => `${r.target.sourceFolderId}|${r.entry.action}|${flagKey(r.entry)}`,
+    );
     for (const group of flagGroups.values()) {
-      if (!this.running || !run.take(group.map((r) => r.entry.id))) return;
+      if (!this.mayGoOn(accountId) || !run.take(group.map((r) => r.entry.id))) return;
       await this.processFlagGroup(accountId, group);
       run.done();
     }
 
     const deleteGroups = groupBy(deleteEntries, (r) => r.target.sourceFolderId);
     for (const group of deleteGroups.values()) {
-      if (!this.running || !run.take(group.map((r) => r.entry.id))) return;
+      if (!this.mayGoOn(accountId) || !run.take(group.map((r) => r.entry.id))) return;
       await this.processDeleteGroup(accountId, group);
       run.done();
     }
@@ -774,33 +824,26 @@ export class OutboundProcessor {
 
   /** One STORE covering every UID in the group (see `syncFlagsToImap` for why it is unguarded). */
   private async processFlagGroup(accountId: string, group: ResolvedEntry[]): Promise<void> {
+    const seal = this.seal(accountId);
+    const epoch = seal.epoch;
     const action = group[0].entry.action as "flag_add" | "flag_remove";
-    const flag = (group[0].entry.payload as { flag?: string }).flag;
-    if (!flag) {
-      for (const { entry } of group) await this.markDead(entry, "Missing flag in payload");
-      return;
-    }
-
-    const folderImapName = await this.getFolderImapName(group[0].target.sourceFolderId);
-    if (!folderImapName) {
-      for (const { entry } of group)
-        await this.markFailed(entry, "Cannot resolve folder IMAP name");
-      return;
-    }
-
-    let client: ImapClient;
-    try {
-      client = this.getImapClient(accountId);
-    } catch (err) {
-      // A connection gone mid-batch fails the group rather than escaping and leaving every
-      // entry in it claimed until restart.
-      const errMsg = err instanceof Error ? err.message : String(err);
-      for (const { entry } of group) await this.markFailed(entry, errMsg);
-      return;
-    }
-
     const uids = group.map((g) => g.target.sourceUid);
+
+    // Everything inside the try: a connection or the keys gone mid-batch settle the group
+    // rather than escaping and leaving every entry in it claimed until restart.
     try {
+      const flag = this.flagOf(seal, group[0].entry);
+      if (!flag) {
+        const failure: Failure = { text: "Missing flag in payload", errorClass: "internal" };
+        for (const { entry } of group) await this.markDead(entry, failure);
+        return;
+      }
+      const folderImapName = await this.getFolderImapName(group[0].target.sourceFolderId);
+      if (!folderImapName) {
+        for (const { entry } of group) await this.markFailed(entry, UNKNOWN_FOLDER);
+        return;
+      }
+      const client = this.getImapClient(accountId);
       let result: Awaited<ReturnType<typeof syncFlagsToImap>>;
       const lock = await client.getMailboxLock(folderImapName);
       try {
@@ -814,28 +857,43 @@ export class OutboundProcessor {
         await this.markCompletedBatch(entries);
         await this.logAuditBatch(accountId, entries);
       } else {
-        for (const { entry } of group)
-          await this.markFailed(entry, "IMAP operation returned false");
+        for (const { entry } of group) await this.markFailed(entry, REFUSED);
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, accountId, action, count: group.length }, "IMAP operation failed");
-      for (const { entry } of group) await this.markFailed(entry, errMsg);
+      await this.settleThrown(
+        seal,
+        epoch,
+        group.map((g) => g.entry),
+        err,
+      );
     }
+  }
+
+  /** The flag an entry sets; a keyword is found in the sealed list by its hash. */
+  private flagOf(seal: AccountSeal, entry: QueueEntry): string | undefined {
+    const payload = entry.payload as { flag?: string; keyword_hash?: string; keywords?: string };
+    if (payload.flag || !payload.keyword_hash || !payload.keywords) return payload.flag;
+    const keywords = seal.openJson<string[]>(
+      "message.keywords",
+      Buffer.from(payload.keywords, "hex"),
+    );
+    return keywords.find(
+      (keyword) => seal.keywordHashes([keyword])[0].toString("hex") === payload.keyword_hash,
+    );
   }
 
   /** One DELETE (STORE \Deleted + EXPUNGE) covering every UID in the group. */
   private async processDeleteGroup(accountId: string, group: ResolvedEntry[]): Promise<void> {
-    const folderImapName = await this.getFolderImapName(group[0].target.sourceFolderId);
-    if (!folderImapName) {
-      for (const { entry } of group)
-        await this.markFailed(entry, "Cannot resolve folder IMAP name");
-      return;
-    }
-
+    const seal = this.seal(accountId);
+    const epoch = seal.epoch;
     const uids = group.map((g) => g.target.sourceUid);
 
     try {
+      const folderImapName = await this.getFolderImapName(group[0].target.sourceFolderId);
+      if (!folderImapName) {
+        for (const { entry } of group) await this.markFailed(entry, UNKNOWN_FOLDER);
+        return;
+      }
       const client = this.getImapClient(accountId);
       const lock = await client.getMailboxLock(folderImapName);
       try {
@@ -848,9 +906,12 @@ export class OutboundProcessor {
       await this.markCompletedBatch(entries);
       await this.logAuditBatch(accountId, entries);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, accountId, action: "delete", count: group.length }, "IMAP operation failed");
-      for (const { entry } of group) await this.markFailed(entry, errMsg);
+      await this.settleThrown(
+        seal,
+        epoch,
+        group.map((g) => g.entry),
+        err,
+      );
     }
   }
 
@@ -860,13 +921,18 @@ export class OutboundProcessor {
    * eventually removes it, so the row is not guaranteed to still be there.
    */
   private async processFolderEntry(accountId: string, entry: QueueEntry): Promise<void> {
-    const imapName = (entry.payload as { imap_name?: string }).imap_name;
-    if (!imapName) {
-      await this.markDead(entry, "Missing imap_name in payload");
-      return;
-    }
-
+    const seal = this.seal(accountId);
+    const epoch = seal.epoch;
     try {
+      const imapName = seal.openHex("folder.imap_name", entry.payload.imap_name);
+      if (!imapName) {
+        await this.markDead(entry, {
+          text: "Missing imap_name in payload",
+          errorClass: "internal",
+        });
+        return;
+      }
+
       const flow = this.getImapClient(accountId).client;
       const result =
         entry.action === "folder_create"
@@ -874,11 +940,11 @@ export class OutboundProcessor {
           : await deleteFolder(flow, imapName);
 
       if (result.permanentError) {
-        await this.markDead(entry, result.permanentError);
+        await this.markDead(entry, { text: result.permanentError, errorClass: "server_refused" });
         return;
       }
       if (!result.success) {
-        await this.markFailed(entry, "IMAP folder operation returned false");
+        await this.markFailed(entry, REFUSED);
         return;
       }
 
@@ -889,9 +955,7 @@ export class OutboundProcessor {
       await this.markCompleted(entry);
       await this.logAudit(accountId, entry);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, entryId: entry.id, action: entry.action, imapName }, "Folder op failed");
-      await this.markFailed(entry, errMsg);
+      await this.settleThrown(seal, epoch, [entry], err);
     }
   }
 
@@ -942,13 +1006,13 @@ export class OutboundProcessor {
     toFolderName: string,
   ): Promise<void> {
     const headerId = entry.message_id
-      ? ((await this.getMessageIdentity(entry.message_id))?.message_id ?? null)
+      ? ((await this.getMessageIdentity(accountId, entry.message_id))?.message_id ?? null)
       : null;
     if (!headerId || !entry.message_id) {
-      await this.markFailed(
-        entry,
-        "Move matched no message in the source folder and the row has no Message-ID to find it by",
-      );
+      await this.markFailed(entry, {
+        text: "Move matched no message in the source folder and the row has no Message-ID to find it by",
+        errorClass: "not_found",
+      });
       return;
     }
 
@@ -968,10 +1032,10 @@ export class OutboundProcessor {
     }
 
     if (foundUid === null) {
-      await this.markFailed(
-        entry,
-        "Move matched no message in the source folder and none in the target folder",
-      );
+      await this.markFailed(entry, {
+        text: "Move matched no message in the source folder and none in the target folder",
+        errorClass: "not_found",
+      });
       return;
     }
 
@@ -979,7 +1043,7 @@ export class OutboundProcessor {
     await this.markCompleted(entry);
     await this.logAudit(accountId, entry, { recoveredUid: foundUid });
     log.info(
-      { entryId: entry.id, messageId: entry.message_id, foundUid, toFolderName },
+      { entryId: entry.id, messageId: entry.message_id, foundUid },
       "Move had already been applied; recovered the message's UID in the target folder",
     );
   }
@@ -988,7 +1052,7 @@ export class OutboundProcessor {
   private async markCompleted(entry: QueueEntry): Promise<void> {
     await this.db
       .updateTable("sync_queue")
-      .set({ status: "completed", processed_at: new Date(), error: null })
+      .set({ status: "completed", processed_at: new Date(), error: null, error_class: null })
       .where("id", "=", entry.id)
       .execute();
   }
@@ -1004,7 +1068,7 @@ export class OutboundProcessor {
     if (entries.length === 0) return;
     await this.db
       .updateTable("sync_queue")
-      .set({ status: "completed", processed_at: new Date(), error: null })
+      .set({ status: "completed", processed_at: new Date(), error: null, error_class: null })
       .where(
         "id",
         "in",
@@ -1014,11 +1078,12 @@ export class OutboundProcessor {
   }
 
   /** Mark a sync_queue entry as failed with retry backoff or escalate to dead */
-  private async markFailed(entry: QueueEntry, error: string): Promise<void> {
+  private async markFailed(entry: QueueEntry, failure: Failure): Promise<void> {
+    if (!this.seal(entry.account_id).available) return this.releaseClaims([entry.id]);
     const newAttempts = entry.attempts + 1;
 
     if (newAttempts >= entry.max_attempts) {
-      await this.markDead(entry, error);
+      await this.markDead(entry, failure);
       return;
     }
 
@@ -1031,100 +1096,107 @@ export class OutboundProcessor {
 
     const nextRetry = new Date(Date.now() + delay);
 
+    const seal = this.seal(entry.account_id);
     await this.db
       .updateTable("sync_queue")
       .set({
         status: "failed",
         attempts: newAttempts,
-        error,
+        error: seal.sealText("sync_queue.error", failure.text),
+        error_class: failure.errorClass,
         next_retry_at: nextRetry,
       })
       .where("id", "=", entry.id)
       .execute();
 
     log.warn(
-      { entryId: entry.id, attempts: newAttempts, nextRetryAt: nextRetry.toISOString(), error },
+      {
+        entryId: entry.id,
+        attempts: newAttempts,
+        nextRetryAt: nextRetry.toISOString(),
+        class: failure.errorClass,
+      },
       "Sync queue entry failed, will retry",
     );
   }
 
-  /** Mark a sync_queue entry as dead (exhausted retries) */
-  private async markDead(entry: QueueEntry, error: string): Promise<void> {
-    // Giving up on an operation is the sync engine's own decision, and the sync_error
-    // event this write fires reports its origin from the writer GUC like every other
-    // event on the channel -- without the helper it would name the consumer as the
-    // author of PostIMAP abandoning its work.
-    await withSyncWriter(this.db, (trx) =>
-      trx
+  /**
+   * Mark a sync_queue entry as dead (exhausted retries), keep a durable record of a write
+   * that will never reach the server, then correct the mirror.
+   *
+   * Entry and notification are one transaction, sealed before it opens: an entry given up on
+   * without the consumer being told would be the one failure nobody learns of.
+   *
+   * The consumer's value is still sitting in the column it wrote. Waiting for the next poll
+   * to overwrite it leaves an unbounded window where PG claims something about the message
+   * that the server does not agree with, so the folder is re-read straight away and
+   * `reverted_at` records that it was.
+   */
+  private async markDead(entry: QueueEntry, failure: Failure): Promise<void> {
+    const seal = this.seal(entry.account_id);
+    const target = resolveTarget(entry);
+    const folderId = target.resolved ? target.sourceFolderId : entry.folder_id;
+
+    let columns: { queue: Buffer; notification: Buffer; detail: Buffer };
+    try {
+      const identity = entry.message_id
+        ? await this.getMessageIdentity(entry.account_id, entry.message_id)
+        : null;
+      columns = {
+        queue: seal.sealText("sync_queue.error", failure.text),
+        notification: seal.sealText("sync_notification.error", failure.text),
+        // Captured rather than joined: retention removes an expunged message well before it
+        // removes the notification, and a bare UUID renders as nothing.
+        detail: seal.sealJson("sync_notification.detail", {
+          attempted: this.attempted(seal, entry),
+          attempts: entry.attempts + 1,
+          ...identity,
+        }),
+      };
+    } catch (err) {
+      if (err instanceof LockedError) return this.releaseClaims([entry.id]);
+      throw err;
+    }
+
+    const notification = await withSyncWriter(this.db, async (trx) => {
+      await trx
         .updateTable("sync_queue")
         .set({
           status: "dead",
           attempts: entry.attempts + 1,
-          error,
+          error: columns.queue,
+          error_class: failure.errorClass,
           processed_at: new Date(),
         })
         .where("id", "=", entry.id)
-        .execute(),
-    );
-
-    await this.logAudit(entry.account_id, entry, { dead: true, error });
-    await this.recordFailedWrite(entry, error);
-
+        .execute();
+      return trx
+        .insertInto("sync_notifications")
+        .values({
+          account_id: entry.account_id,
+          action: entry.action,
+          // Read back rather than named: either row can be gone since the entry was claimed.
+          message_id: sql`(SELECT id FROM messages WHERE id = ${entry.message_id}::uuid)`,
+          folder_id: sql`(SELECT id FROM folders WHERE id = ${folderId}::uuid)`,
+          error: columns.notification,
+          error_class: failure.errorClass,
+          detail: columns.detail,
+        })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+    });
     log.error(
-      { entryId: entry.id, action: entry.action, error },
+      { entryId: entry.id, action: entry.action, class: failure.errorClass },
       "Sync queue entry dead-lettered after max attempts",
     );
-  }
-
-  /**
-   * Keep a durable record of a write that will never reach the server, then correct the
-   * mirror.
-   *
-   * The consumer's value is still sitting in the column it wrote. Waiting for the next
-   * poll to overwrite it leaves an unbounded window where PG claims something about the
-   * message that the server does not agree with, so the folder is re-read straight away
-   * and `reverted_at` records that it was.
-   */
-  private async recordFailedWrite(entry: QueueEntry, error: string): Promise<void> {
-    const target = resolveTarget(entry);
-    const folderId = target.resolved ? target.sourceFolderId : entry.folder_id;
-    const identity = entry.message_id ? await this.getMessageIdentity(entry.message_id) : null;
-
-    let notificationId: string;
-    try {
-      const row = await withSyncWriter(this.db, (trx) =>
-        trx
-          .insertInto("sync_notifications")
-          .values({
-            account_id: entry.account_id,
-            action: entry.action,
-            message_id: entry.message_id,
-            folder_id: folderId,
-            error,
-            detail: {
-              attempted: entry.payload,
-              attempts: entry.attempts + 1,
-              // Captured rather than joined: retention removes an expunged message well
-              // before it removes this row, and a bare UUID renders as nothing.
-              header_message_id: identity?.message_id ?? null,
-              subject: identity?.subject ?? null,
-            },
-          })
-          .returning("id")
-          .executeTakeFirstOrThrow(),
-      );
-      notificationId = String(row.id);
-    } catch (err) {
-      log.error({ err, entryId: entry.id }, "Failed to record a dead-lettered write");
-      return;
-    }
+    await this.logAudit(entry.account_id, entry, { dead: true, error: failure.text });
 
     try {
       if (await this.revertFailedWrite(entry, target)) {
         await this.db
           .updateTable("sync_notifications")
           .set({ reverted_at: new Date() })
-          .where("id", "=", notificationId)
+          .where("id", "=", notification.id)
           .execute();
       }
     } catch (err) {
@@ -1133,6 +1205,16 @@ export class OutboundProcessor {
       // against the server yet.
       log.warn({ err, entryId: entry.id, folderId }, "Could not correct the mirror");
     }
+  }
+
+  /** An entry's payload for the notification, its sealed parts opened. */
+  private attempted(seal: AccountSeal, entry: QueueEntry): Record<string, unknown> {
+    const { keywords: _keywords, keyword_hash, imap_name, ...plain } = entry.payload;
+    return {
+      ...plain,
+      ...(keyword_hash ? { flag: this.flagOf(seal, entry) } : {}),
+      ...(imap_name ? { imap_name: seal.openHex("folder.imap_name", imap_name) } : {}),
+    };
   }
 
   /**
@@ -1220,7 +1302,9 @@ export class OutboundProcessor {
         }
         if (!flags) return false;
 
-        await updateFlags(this.db, target.sourceFolderId, [{ uid: target.sourceUid, flags }]);
+        await updateFlags(this.db, this.seal(entry.account_id), target.sourceFolderId, [
+          { uid: target.sourceUid, flags },
+        ]);
         return true;
       }
 
@@ -1232,28 +1316,41 @@ export class OutboundProcessor {
   }
 
   /**
-   * The RFC 5322 Message-ID and subject. The header id survives a move where a UID does
-   * not, and both survive in a notification after the row itself is purged.
+   * The RFC 5322 Message-ID, subject and recipients. The header id survives a move where a
+   * UID does not, and all of them survive in a notification after the row itself is purged.
    */
   private async getMessageIdentity(
+    accountId: string,
     messageId: string,
-  ): Promise<{ message_id: string | null; subject: string | null } | null> {
+  ): Promise<{ message_id: string | null; subject: string | null; to: string[] | null } | null> {
     const row = await this.db
       .selectFrom("messages")
-      .select(["message_id", "subject"])
+      .select(["message_id", "envelope"])
       .where("id", "=", messageId)
       .executeTakeFirst();
-    return row ?? null;
+    if (!row) return null;
+    const seal = this.seal(accountId);
+    const { subject, to } = seal.openJson<{ subject: string | null; to: string[] | null }>(
+      "message.envelope",
+      row.envelope,
+    );
+    return { message_id: seal.openText("message.message_id", row.message_id), subject, to };
   }
 
   /** Look up imap_name from folder UUID */
   private async getFolderImapName(folderId: string): Promise<string | null> {
     const row = await this.db
       .selectFrom("folders")
-      .select("imap_name")
+      .select(["account_id", "imap_name"])
       .where("id", "=", folderId)
       .executeTakeFirst();
-    return row?.imap_name ?? null;
+    return row ? this.seal(row.account_id).openText("folder.imap_name", row.imap_name) : null;
+  }
+
+  /** The operation is done by the time it is audited; without keys the line says no more than that. */
+  private sealDetail(accountId: string, detail?: Record<string, unknown>): Buffer | null {
+    const seal = this.seal(accountId);
+    return detail && seal.available ? seal.sealJson("sync_audit.detail", detail) : null;
   }
 
   /** Write to sync_audit table */
@@ -1271,7 +1368,7 @@ export class OutboundProcessor {
           action: entry.action,
           message_id: entry.message_id,
           folder_id: entry.folder_id,
-          detail: extraDetail ?? null,
+          detail: this.sealDetail(accountId, extraDetail),
         })
         .execute();
     } catch (err) {
@@ -1296,7 +1393,7 @@ export class OutboundProcessor {
             action: entry.action,
             message_id: entry.message_id,
             folder_id: entry.folder_id,
-            detail: extraDetail ?? null,
+            detail: this.sealDetail(accountId, extraDetail),
           })),
         )
         .execute();

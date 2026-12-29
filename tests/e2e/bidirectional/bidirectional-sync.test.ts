@@ -11,6 +11,8 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
+import { withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -23,7 +25,7 @@ afterAll(async () => {
 });
 
 function makeInbound(): InboundSync {
-  return new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+  return new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
 }
 
 function makeOutbound(): OutboundProcessor {
@@ -35,6 +37,7 @@ function makeOutbound(): OutboundProcessor {
     60_000,
     60_000,
     5,
+    sealOf,
   );
 }
 
@@ -62,7 +65,7 @@ async function deliverAndSync(
 
   const msgRows = await ctx.pgSql`
     SELECT id, imap_uid FROM messages
-    WHERE folder_id = ${ctx.folderId} AND subject = ${subject} AND expunged_at IS NULL
+    WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)}) AND expunged_at IS NULL
   `;
   expect(msgRows).toHaveLength(1);
   return { msgId: msgRows[0].id, imapUid: Number(msgRows[0].imap_uid) };

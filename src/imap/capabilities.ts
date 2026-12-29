@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ImapFlow } from "imapflow";
 import type { Kysely } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
+import type { AccountSeal } from "../keys/account-seal.js";
 
 export interface ServerCapabilities {
   condstore: boolean;
@@ -63,29 +65,29 @@ export function markCondstoreUnreliable(caps: ServerCapabilities): void {
   caps.qresync = false;
 }
 
-/** Store detected capabilities in the accounts table */
+/** Store detected capabilities on the account, unless it has the same ones already. */
 export async function cacheCapabilities(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
   caps: ServerCapabilities,
 ): Promise<void> {
+  if (isDeepStrictEqual(await getCachedCapabilities(db, seal), caps)) return;
+  const capabilities = seal.sealJson("account.capabilities", caps);
   await withSyncWriter(db, (trx) =>
-    trx.updateTable("accounts").set({ capabilities: caps }).where("id", "=", accountId).execute(),
+    trx.updateTable("accounts").set({ capabilities }).where("id", "=", seal.accountId).execute(),
   );
 }
 
 /** Retrieve cached capabilities from the accounts table */
 export async function getCachedCapabilities(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
 ): Promise<ServerCapabilities | null> {
   const row = await db
     .selectFrom("accounts")
     .select("capabilities")
-    .where("id", "=", accountId)
+    .where("id", "=", seal.accountId)
     .executeTakeFirst();
 
-  if (!row?.capabilities) return null;
-
-  return row.capabilities as ServerCapabilities;
+  return seal.openJson<ServerCapabilities>("account.capabilities", row?.capabilities ?? null);
 }

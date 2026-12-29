@@ -35,7 +35,7 @@ export async function moveMessages(
   if (capabilities.move) {
     const result = await client.messageMove(uids, targetFolder, { uid: true });
     if (result === false) {
-      log.warn({ uids, targetFolder }, "MOVE returned false (message range may not exist)");
+      log.warn({ uids }, "MOVE returned false (message range may not exist)");
       return { success: false, uidMap: new Map() };
     }
 
@@ -45,7 +45,7 @@ export async function moveMessages(
   // Fallback: COPY + DELETE
   const copyResult = await client.messageCopy(uids, targetFolder, { uid: true });
   if (copyResult === false) {
-    log.warn({ uids, targetFolder }, "COPY returned false (message range may not exist)");
+    log.warn({ uids }, "COPY returned false (message range may not exist)");
     return { success: false, uidMap: new Map() };
   }
 
@@ -56,10 +56,7 @@ export async function moveMessages(
   } catch (err) {
     // COPY succeeded but DELETE failed: messages exist in both folders temporarily.
     // Inbound sync will clean up on the next cycle.
-    log.warn(
-      { err, uids, targetFolder },
-      "COPY succeeded but DELETE failed; inbound sync will resolve",
-    );
+    log.warn({ err, uids }, "COPY succeeded but DELETE failed; inbound sync will resolve");
   }
 
   return { success: true, uidMap };

@@ -22,6 +22,8 @@ import {
   testTls,
 } from "../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../setup/mailserver-admin.js";
+import { insertAccount, sealRow } from "../setup/sealed-fixtures.js";
+import { sealOf } from "../setup/test-keys.js";
 
 // Container-internal listen port (toxiproxy binds to this inside the container)
 const PROXY_LISTEN_PORT = 23001;
@@ -52,19 +54,22 @@ beforeAll(async () => {
   pgSql = connectPg(schema);
   db = createTestDb(getDatabaseUrl(schema));
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (
-      ${accountId}, ${testEmail}, ${env.IMAP_HOST}, ${env.IMAP_PORT},
-      ${testEmail}, ${Buffer.from(testPassword)},
-      true, 'active'
-    )
-  `;
+  await insertAccount(pgSql, {
+    id: accountId,
+    is_active: true,
+    state: "active",
+    connection: {
+      imap: {
+        host: env.IMAP_HOST,
+        port: env.IMAP_PORT,
+        user: testEmail,
+        password: Buffer.from(testPassword),
+      },
+      smtp: null,
+    },
+  });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
   const directClient = await connectImap({ user: testEmail, password: testPassword });
   await appendBulkMessages(directClient, "INBOX", 10, ["\\Seen"]);
@@ -119,7 +124,7 @@ describe("Chaos: slow IMAP responses", () => {
     try {
       await proxyClient.connect();
 
-      const inbound = new InboundSync(proxyClient, db, accountId, testCapabilities);
+      const inbound = new InboundSync(proxyClient, db, sealOf(accountId), testCapabilities);
       const result = await inbound.fullSync(folderId, "INBOX");
 
       expect(result.errors).toEqual([]);
