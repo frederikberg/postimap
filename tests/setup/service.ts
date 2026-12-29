@@ -133,7 +133,12 @@ export interface Service {
  */
 export async function startService(
   schema: string,
-  options: { relays?: Relay[]; config?: Partial<typeof MAIL_CONFIG>; resealSettleMs?: number } = {},
+  options: {
+    relays?: Pick<Relay, "close">[];
+    config?: Partial<typeof MAIL_CONFIG & { MAX_MESSAGE_BYTES: number }>;
+    dav?: Partial<typeof DAV_CONFIG>;
+    resealSettleMs?: number;
+  } = {},
 ): Promise<Service> {
   const pg = await startRelay(env.PG_HOST, env.PG_PORT);
   const url = `postgresql://${env.PG_USER}:${env.PG_PASSWORD}@${pg.host}:${pg.port}/${env.PG_DATABASE}?search_path=${schema}`;
@@ -144,7 +149,7 @@ export async function startService(
   const reseal = new ResealJob(db, vault, options.resealSettleMs ?? 200);
   reseal.start();
   const orchestrator = new Orchestrator(db, { ...MAIL_CONFIG, ...options.config }, url, vault);
-  const dav = new DavOrchestrator(db, DAV_CONFIG, url, vault);
+  const dav = new DavOrchestrator(db, { ...DAV_CONFIG, ...options.dav }, url, vault);
   await orchestrator.start();
   await dav.start();
 
