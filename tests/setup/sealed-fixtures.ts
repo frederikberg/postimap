@@ -343,6 +343,22 @@ export function nameHash(accountId: string, name: string): Buffer {
   return sealOf(accountId).hash("folder.imap_name", name);
 }
 
+/** An outbox attachment as a consumer inserts it: meta and data sealed with the account's key. */
+export function sealOutboxAttachment(
+  accountId: string,
+  content: { filename: string; content_type: string; content_id?: string; data: Buffer },
+): Row {
+  const seal = sealOf(accountId);
+  return {
+    meta: seal.sealJson("outbox_attachment.meta", {
+      filename: content.filename,
+      content_type: content.content_type,
+      ...(content.content_id ? { content_id: content.content_id } : {}),
+    }),
+    data: seal.seal("attachment.data", content.data),
+  };
+}
+
 /** Runs `fn` in the transaction it is given, or in one of its own. */
 async function together(
   sql: Sql,
