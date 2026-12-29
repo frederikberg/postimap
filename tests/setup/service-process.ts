@@ -12,6 +12,8 @@ import { waitFor } from "./wait-for.js";
 export interface ServiceProcess {
   /** The database it migrated and works on. */
   sql: postgres.Sql;
+  /** What it proves itself to the keeper with: a shared secret, or a pod's token. */
+  secretFile: string;
   start(): Promise<void>;
   /** End it without a word, as a power cut does. */
   kill(): Promise<void>;
@@ -63,6 +65,7 @@ export async function serviceProcess(
   };
   return {
     sql,
+    secretFile: join(folder, "sync"),
     start: async () => {
       child = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
         env: {
@@ -77,6 +80,7 @@ export async function serviceProcess(
           POSTIMAP_KEEPER_HOST: "127.0.0.1",
           POSTIMAP_KEEPER_PORT: String(keeperPort),
           POSTIMAP_KEEPER_SECRET_FILE: join(folder, "sync"),
+          POSTIMAP_KEEPER_TOKEN_FILE: join(folder, "sync"),
           POSTIMAP_KEEPER_POLL_SECONDS: "1",
           POSTIMAP_IMAP_TLS_REJECT_UNAUTHORIZED: "false",
           POSTIMAP_SMTP_TLS_REJECT_UNAUTHORIZED: "false",
