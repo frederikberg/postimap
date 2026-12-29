@@ -58,11 +58,12 @@ export type Domain =
   | "probe.error";
 
 /**
- * No key is held for the account. Neither a failure nor worth a retry: whoever meets it puts
- * its work back as it was, and the account goes on when its keys arrive.
+ * No key is held for the account, or not the one a value names (`missing`: the account's set
+ * of keys changed and the new ones are not here yet). Neither a failure nor worth an attempt:
+ * whoever meets it puts its work back as it was, and it goes on when the keys arrive.
  */
 export class LockedError extends Error {
-  constructor(readonly reason: "locked" | "unreachable" | "incomplete" = "locked") {
+  constructor(readonly reason: "locked" | "unreachable" | "incomplete" | "missing" = "locked") {
     super("No key is held for this account");
     this.name = "LockedError";
   }
@@ -113,7 +114,7 @@ export class AccountSeal {
   open(domain: Domain, sealed: Buffer): Buffer {
     const ring = this.ring();
     const key = ring.byId.get(keyIdOf(sealed, domain).toString("hex"));
-    if (!key) throw new Error(`a value of ${domain} names a key this account does not have`);
+    if (!key) throw new LockedError("missing");
     return open(key, sealed, domain);
   }
 

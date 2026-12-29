@@ -39,3 +39,8 @@ export async function retryWithBackoff<T>(
 
   throw lastError;
 }
+
+/** When to look again at work that waits for something about to arrive. */
+export function inAMoment(): Date {
+  return new Date(Date.now() + 10_000);
+}

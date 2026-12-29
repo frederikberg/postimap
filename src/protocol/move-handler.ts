@@ -19,7 +19,9 @@ export interface BatchMoveResult {
  * Move any number of messages to a target folder via IMAP in a single command.
  *
  * Uses RFC 6851 MOVE if available (atomic, server-side).
- * Falls back to COPY + delete for servers without MOVE support.
+ * Falls back to COPY + delete for servers without MOVE support. `copied` runs between the two,
+ * so that the caller can record where the copies are: a run cut short after it only has the
+ * originals left to remove, and does not copy a second time.
  *
  * A UID absent from the source folder is not an IMAP error -- the server silently
  * ignores it -- so `uidMap` is the only way to tell which of the requested UIDs actually
@@ -31,34 +33,24 @@ export async function moveMessages(
   uids: number[],
   targetFolder: string,
   capabilities: ServerCapabilities,
+  copied: (uidMap: Map<number, number>) => Promise<void> = async () => {},
 ): Promise<BatchMoveResult> {
-  if (capabilities.move) {
-    const result = await client.messageMove(uids, targetFolder, { uid: true });
-    if (result === false) {
-      log.warn({ uids }, "MOVE returned false (message range may not exist)");
-      return { success: false, uidMap: new Map() };
-    }
-
-    return { success: true, uidMap: result.uidMap ?? new Map() };
-  }
-
-  // Fallback: COPY + DELETE
-  const copyResult = await client.messageCopy(uids, targetFolder, { uid: true });
-  if (copyResult === false) {
-    log.warn({ uids }, "COPY returned false (message range may not exist)");
+  const useMove = capabilities.move;
+  const result = useMove
+    ? await client.messageMove(uids, targetFolder, { uid: true })
+    : await client.messageCopy(uids, targetFolder, { uid: true });
+  if (result === false) {
+    log.warn({ uids }, "The server refused the move (message range may not exist)");
     return { success: false, uidMap: new Map() };
   }
 
-  const uidMap = copyResult.uidMap ?? new Map();
-
-  try {
-    await client.messageDelete(uids, { uid: true });
-  } catch (err) {
-    // COPY succeeded but DELETE failed: messages exist in both folders temporarily.
-    // Inbound sync will clean up on the next cycle.
-    log.warn({ err, uids }, "COPY succeeded but DELETE failed; inbound sync will resolve");
+  const uidMap = result.uidMap ?? new Map<number, number>();
+  if (!useMove) {
+    await copied(uidMap);
+    if (!(await client.messageDelete(uids, { uid: true }))) {
+      return { success: false, uidMap };
+    }
   }
-
   return { success: true, uidMap };
 }
 

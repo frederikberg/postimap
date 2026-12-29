@@ -22,6 +22,15 @@ export interface WrappedKey {
   wrapped: Buffer;
 }
 
+export interface Unlocked {
+  open: Set<string>;
+  /**
+   * Whether a copy that knows who is unlocked was among those that answered. Without one,
+   * not being in `open` says nothing about a person.
+   */
+  known: boolean;
+}
+
 /** The key service as the vault sees it. */
 export interface KeyService {
   /**
@@ -30,8 +39,8 @@ export interface KeyService {
    * @throws OutdatedError when the version is not the current one
    */
   keys(version: HolderVersion, wrapped: WrappedKey[]): Promise<Buffer[]>;
-  /** Of these persons, the ones that are unlocked. Empty when nobody answers. */
-  unlocked(versions: HolderVersion[]): Promise<Set<string>>;
+  /** Which of these persons are unlocked under the version named. */
+  unlocked(versions: HolderVersion[]): Promise<Unlocked>;
   close?(): Promise<void>;
 }
 
@@ -157,8 +166,9 @@ export class KeeperClient implements KeyService {
     return this.openKeys(answer, version.holderId, wrapped);
   }
 
-  async unlocked(versions: HolderVersion[]): Promise<Set<string>> {
+  async unlocked(versions: HolderVersion[]): Promise<Unlocked> {
     const open = new Set<string>();
+    let known = false;
     const persons = Object.fromEntries(
       versions
         .filter((v) => v.generation >= (this.highest.get(v.holderId) ?? 0))
@@ -169,11 +179,12 @@ export class KeeperClient implements KeyService {
     for (const address of await this.copies()) {
       const answer = await this.ask(address, "/state", body);
       if (answer?.status !== 200) continue;
+      if (answer.body.filled) known = true;
       for (const [person, state] of Object.entries(answer.body.persons as object)) {
         if (state === "open") open.add(person);
       }
     }
-    return open;
+    return { open, known };
   }
 
   private guardAgainstSetBack(version: HolderVersion): void {
