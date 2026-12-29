@@ -18,6 +18,7 @@ import {
   createTestSchema,
   dropTestSchema,
 } from "../../setup/pg-helpers.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
 const testEmail = `caps-test-${randomUUID().slice(0, 8)}@${env.TEST_DOMAIN}`;
@@ -111,9 +112,9 @@ describe("capability caching", () => {
 
   test("caches capabilities to PG and retrieves them", async () => {
     const caps = detectCapabilities(imapClient.client);
-    await cacheCapabilities(db, accountId, caps);
+    await cacheCapabilities(db, sealOf(accountId), caps);
 
-    const cached = await getCachedCapabilities(db, accountId);
+    const cached = await getCachedCapabilities(db, sealOf(accountId));
     expect(cached).not.toBeNull();
     expect(cached?.idle).toBe(caps.idle);
     expect(cached?.condstore).toBe(caps.condstore);
@@ -124,7 +125,7 @@ describe("capability caching", () => {
   });
 
   test("returns null when no capabilities cached", async () => {
-    const cached = await getCachedCapabilities(db, randomUUID());
+    const cached = await getCachedCapabilities(db, sealOf(randomUUID()));
     expect(cached).toBeNull();
   });
 });

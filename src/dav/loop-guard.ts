@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import type { Database } from "../db/schema.js";
+import type { AccountSeal } from "../keys/account-seal.js";
 
 /**
  * Every server href an account's pending outbound work still refers to: the object's
@@ -13,24 +14,28 @@ import type { Database } from "../db/schema.js";
  */
 export async function getPendingHrefs(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
 ): Promise<Set<string>> {
   const rows = await sql<{
-    object_href: string | null;
+    object_href: Buffer | null;
     old_href: string | null;
     href: string | null;
   }>`
     SELECT o.href AS object_href, q.payload->>'old_href' AS old_href, q.payload->>'href' AS href
     FROM dav_sync_queue q
     LEFT JOIN dav_objects o ON o.id = q.object_id
-    WHERE q.account_id = ${accountId}
+    WHERE q.account_id = ${seal.accountId}
       AND q.object_id IS NOT NULL
       AND q.status IN ('pending', 'processing', 'failed')
   `.execute(db);
 
   const hrefs = new Set<string>();
   for (const row of rows.rows) {
-    for (const href of [row.object_href, row.old_href, row.href]) {
+    for (const href of [
+      seal.openText("dav_object.href", row.object_href),
+      seal.openHex("dav_object.href", row.old_href),
+      seal.openHex("dav_object.href", row.href),
+    ]) {
       if (href) hrefs.add(href);
     }
   }

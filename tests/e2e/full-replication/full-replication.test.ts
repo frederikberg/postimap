@@ -16,6 +16,8 @@ import {
   testCapabilities,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -39,10 +41,7 @@ async function createIsolatedFolder(name: string): Promise<{ folderId: string; i
     await setupClient.logout();
   }
   const folderId = randomUUID();
-  await ctx.pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name)
-    VALUES (${folderId}, ${ctx.accountId}, ${name}, ${name})
-  `;
+  await ctx.pgSql`INSERT INTO folders ${ctx.pgSql(sealRow("folders", { id: folderId, account_id: ctx.accountId, imap_name: name, display_name: name }))}`;
   return { folderId, imapName: name };
 }
 
@@ -57,7 +56,12 @@ describe("E2E: full replication", () => {
     await appendBulkMessages(directClient, imapName, MESSAGE_COUNT, ["\\Seen"]);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const result = await inbound.fullSync(folderId, imapName);
 
     expect(result.errors).toEqual([]);
@@ -68,12 +72,15 @@ describe("E2E: full replication", () => {
     `;
     expect(Number(countRows[0].cnt)).toBe(MESSAGE_COUNT);
 
-    const sampleRows = await ctx.pgSql`
-      SELECT subject, from_addr, is_seen FROM messages
+    const sampleRows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND expunged_at IS NULL
       ORDER BY imap_uid::integer
       LIMIT 5
-    `;
+    `,
+    );
     expect(sampleRows).toHaveLength(5);
     for (const row of sampleRows) {
       expect(row.subject).toMatch(/^Bulk message \d+$/);
@@ -132,16 +139,24 @@ describe("E2E: full replication", () => {
     }
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const result = await inbound.fullSync(folderId, imapName);
 
     expect(result.errors).toEqual([]);
     expect(result.newMessages).toBe(MESSAGE_COUNT);
 
-    const allRows = await ctx.pgSql`
-      SELECT body_text, body_html, subject FROM messages
+    const allRows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND expunged_at IS NULL
-    `;
+    `,
+    );
     expect(allRows).toHaveLength(MESSAGE_COUNT);
     for (const row of allRows) {
       expect(row.body_text).toBeTruthy();
@@ -210,16 +225,24 @@ describe("E2E: full replication", () => {
     await directClient.append(imapName, Buffer.from(rawEmail), ["\\Seen"]);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const result = await inbound.fullSync(folderId, imapName);
 
     expect(result.errors).toEqual([]);
     expect(result.newMessages).toBe(1);
 
-    const msgRows = await ctx.pgSql`
-      SELECT id, subject, body_text FROM messages
+    const msgRows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND expunged_at IS NULL
-    `;
+    `,
+    );
     expect(msgRows).toHaveLength(1);
     expect(msgRows[0].subject).toContain("Attachment Test");
     expect(msgRows[0].body_text).toContain("binary attachment");
@@ -254,7 +277,12 @@ describe("E2E: full replication", () => {
     await appendBulkMessages(directClient, imapName, MESSAGE_COUNT, ["\\Seen"]);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     expect((await inbound.fullSync(folderId, imapName)).newMessages).toBe(MESSAGE_COUNT);
 
     // The restart case: nothing changed on the server.
@@ -277,10 +305,13 @@ describe("E2E: full replication", () => {
     expect(repaired.errors).toEqual([]);
     expect(repaired.newMessages).toBe(1);
 
-    const [restored] = await ctx.pgSql<{ subject: string }[]>`
-      SELECT subject FROM messages
+    const [restored] = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND imap_uid = ${hole.imap_uid} AND expunged_at IS NULL
-    `;
+    `,
+    );
     expect(restored.subject).toBe(hole.subject);
 
     const countRows = await ctx.pgSql`
@@ -314,7 +345,12 @@ describe("E2E: full replication", () => {
     });
 
     try {
-      const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+      const inbound = new InboundSync(
+        ctx.imapClient,
+        ctx.db,
+        sealOf(ctx.accountId),
+        testCapabilities,
+      );
       const result = await inbound.fullSync(folderId, imapName, true);
       expect(result.errors).toEqual([]);
       expect(result.newMessages).toBe(MESSAGE_COUNT);

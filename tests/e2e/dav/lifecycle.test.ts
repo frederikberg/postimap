@@ -15,6 +15,8 @@ import {
   sampleEvent,
 } from "../../setup/dav-helpers.js";
 import { env, getRadicaleUrl } from "../../setup/env.js";
+import { sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface DavEvent {
@@ -86,9 +88,9 @@ beforeAll(async () => {
     events.push(JSON.parse(payload) as DavEvent);
   });
 
-  outbound = new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000);
+  outbound = new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000, sealOf);
   await outbound.start();
-  accountSync = new DavAccountSync(ctx.davAccountId, ctx.db, config, outbound);
+  accountSync = new DavAccountSync(ctx.davAccountId, ctx.db, config, ctx.vault, outbound);
 });
 
 afterAll(async () => {
@@ -212,11 +214,9 @@ describe("E2E: DAV account lifecycle", () => {
       .where("href", "=", calendarUrl)
       .executeTakeFirstOrThrow();
     const uid = `consumer-${randomUUID()}`;
-    const [obj] = await ctx.pgSql<{ id: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${ctx.davAccountId}, ${collection.id}, ${sampleEvent(uid, "From the consumer")})
-      RETURNING id
-    `;
+    const [obj] = await ctx.pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "From the consumer") }))} RETURNING id`;
 
     const row = await waitFor(async () => {
       const r = await ctx.db

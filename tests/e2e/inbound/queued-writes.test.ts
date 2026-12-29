@@ -12,6 +12,8 @@ import {
   waitFor,
 } from "../../setup/e2e-helpers.js";
 import { insertMirroredFolder } from "../../setup/pg-helpers.js";
+import { sealRow, withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -28,7 +30,7 @@ afterAll(async () => {
 });
 
 function inbound(caps = testCapabilities): InboundSync {
-  return new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, caps);
+  return new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), caps);
 }
 
 /**
@@ -60,7 +62,8 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     await deliverToInbox(subject);
     await refresh();
     await inbound().fullSync(ctx.folderId, "INBOX", true);
-    const [msg] = await ctx.pgSql`SELECT id FROM messages WHERE subject = ${subject}`;
+    const [msg] =
+      await ctx.pgSql`SELECT id FROM messages WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
 
     // The contract's delete, as a consumer would issue it.
     await ctx.pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${msg.id}`;
@@ -83,7 +86,8 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     expect(stillQueued[0].status).toBe("pending");
 
     // Not duplicated either: the diff must not have re-inserted it as a new UID.
-    const rows = await ctx.pgSql`SELECT id FROM messages WHERE subject = ${subject}`;
+    const rows =
+      await ctx.pgSql`SELECT id FROM messages WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
     expect(rows).toHaveLength(1);
   });
 
@@ -92,7 +96,8 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     await deliverToInbox(subject);
     await refresh();
     await inbound().fullSync(ctx.folderId, "INBOX", true);
-    const [msg] = await ctx.pgSql`SELECT id FROM messages WHERE subject = ${subject}`;
+    const [msg] =
+      await ctx.pgSql`SELECT id FROM messages WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
     await ctx.pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${msg.id}`;
 
     await refresh();
@@ -113,17 +118,16 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     const archiveId = randomUUID();
     await insertMirroredFolder(
       ctx.pgSql,
-      (tx) => tx`
-        INSERT INTO folders (id, account_id, imap_name, display_name, special_use, initial_sync_done)
-        VALUES (${archiveId}, ${ctx.accountId}, 'Archive', 'Archive', 'archive', true)
-      `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: archiveId, account_id: ctx.accountId, imap_name: "Archive", display_name: "Archive", special_use: "archive", initial_sync_done: true }))}`,
     );
 
     const subject = `No dup move ${randomUUID().slice(0, 8)}`;
     await deliverToInbox(subject);
     await refresh();
     await inbound().fullSync(ctx.folderId, "INBOX", true);
-    const [msg] = await ctx.pgSql`SELECT id FROM messages WHERE subject = ${subject}`;
+    const [msg] =
+      await ctx.pgSql`SELECT id FROM messages WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
 
     // The optimistic move: PG moves the row before PostIMAP has told the server anything.
     await ctx.pgSql`

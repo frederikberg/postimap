@@ -15,6 +15,8 @@ import {
   getDatabaseUrl,
   insertMirroredFolder,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface LogRecord {
@@ -90,6 +92,7 @@ function makeProcessor(
     POLL_MS,
     STALL_MS,
     5,
+    sealOf,
   );
   processors.push(processor);
   return processor;
@@ -109,27 +112,18 @@ function fakeImapClient(
 async function createAccount(): Promise<{ accountId: string; folderId: string }> {
   const accountId = randomUUID();
   const folderId = randomUUID();
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${accountId}, '127.0.0.1', 1, ${`${accountId}@test.local`},
-      ${Buffer.from([0x00])}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
   await insertMirroredFolder(
     pgSql,
-    (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-    `,
+    (tx) =>
+      tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`,
   );
   return { accountId, folderId };
 }
 
 async function insertMessage(accountId: string, folderId: string, uid: number): Promise<string> {
   const id = randomUUID();
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-    VALUES (${id}, ${accountId}, ${folderId}, ${String(uid)}, ${`Message ${uid}`})
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id, account_id: accountId, folder_id: folderId, imap_uid: String(uid), subject: `Message ${uid}` }))}`;
   return id;
 }
 

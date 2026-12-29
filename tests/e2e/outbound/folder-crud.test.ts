@@ -10,6 +10,8 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
+import { nameHash, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -30,6 +32,7 @@ function makeProcessor(): OutboundProcessor {
     60_000,
     60_000,
     5,
+    sealOf,
   );
 }
 
@@ -46,9 +49,7 @@ async function serverHasFolder(name: string): Promise<boolean> {
 
 async function insertFolderAsApp(name: string): Promise<string> {
   const id = randomUUID();
-  await ctx.pgSql`
-    INSERT INTO folders (id, account_id, imap_name) VALUES (${id}, ${ctx.accountId}, ${name})
-  `;
+  await ctx.pgSql`INSERT INTO folders ${ctx.pgSql(sealRow("folders", { id, account_id: ctx.accountId, imap_name: name }))}`;
   return id;
 }
 
@@ -83,7 +84,7 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     const folderId = await insertFolderAsApp(name);
 
     const remote = await discoverFolders(ctx.imapClient.client);
-    await syncFoldersToPg(ctx.db, ctx.accountId, remote, testCapabilities);
+    await syncFoldersToPg(ctx.db, sealOf(ctx.accountId), remote, testCapabilities);
 
     const [row] = await ctx.pgSql<{ deleted_at: Date | null }[]>`
       SELECT deleted_at FROM folders WHERE id = ${folderId}
@@ -104,7 +105,7 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     await ctx.pgSql`UPDATE folders SET deleted_at = now() WHERE id = ${folderId}`;
 
     const remote = await discoverFolders(ctx.imapClient.client);
-    await syncFoldersToPg(ctx.db, ctx.accountId, remote, testCapabilities);
+    await syncFoldersToPg(ctx.db, sealOf(ctx.accountId), remote, testCapabilities);
 
     const [row] = await ctx.pgSql<{ deleted_at: Date | null }[]>`
       SELECT deleted_at FROM folders WHERE id = ${folderId}
@@ -124,10 +125,7 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     await makeProcessor().drain(ctx.accountId);
 
     const messageId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${messageId}, ${ctx.accountId}, ${folderId}, '1', 'Doomed')
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: messageId, account_id: ctx.accountId, folder_id: folderId, imap_uid: "1", subject: "Doomed" }))}`;
 
     await ctx.pgSql`UPDATE folders SET deleted_at = now() WHERE id = ${folderId}`;
     await makeProcessor().drain(ctx.accountId);
@@ -143,13 +141,10 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     // markDead, not markCompleted -- the mail is still on the server, and expunging it in
     // PG would report mail as gone that a user can still see in another client.
     const [inbox] = await ctx.pgSql<{ id: string }[]>`
-      SELECT id FROM folders WHERE account_id = ${ctx.accountId} AND imap_name = 'INBOX'
+      SELECT id FROM folders WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "INBOX")}
     `;
     const messageId = randomUUID();
-    await ctx.pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${messageId}, ${ctx.accountId}, ${inbox.id}, '9001', 'Survivor')
-    `;
+    await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id: messageId, account_id: ctx.accountId, folder_id: inbox.id, imap_uid: "9001", subject: "Survivor" }))}`;
 
     await ctx.pgSql`UPDATE folders SET deleted_at = now() WHERE id = ${inbox.id}`;
     await makeProcessor().drain(ctx.accountId);
@@ -188,7 +183,7 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     `;
 
     const remote = await discoverFolders(ctx.imapClient.client);
-    await syncFoldersToPg(ctx.db, ctx.accountId, remote, testCapabilities);
+    await syncFoldersToPg(ctx.db, sealOf(ctx.accountId), remote, testCapabilities);
 
     const [row] = await ctx.pgSql<{ deleted_at: Date | null }[]>`
       SELECT deleted_at FROM folders WHERE id = ${folderId}
@@ -198,7 +193,7 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
 
   test("deleting INBOX dead-letters instead of retrying a refusal forever", async () => {
     const [inbox] = await ctx.pgSql<{ id: string }[]>`
-      SELECT id FROM folders WHERE account_id = ${ctx.accountId} AND imap_name = 'INBOX'
+      SELECT id FROM folders WHERE account_id = ${ctx.accountId} AND imap_name_hash = ${nameHash(ctx.accountId, "INBOX")}
     `;
     await ctx.pgSql`UPDATE folders SET deleted_at = now() WHERE id = ${inbox.id}`;
 

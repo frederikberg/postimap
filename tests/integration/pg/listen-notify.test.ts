@@ -7,6 +7,7 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow } from "../../setup/sealed-fixtures.js";
 
 let pgSql: postgres.Sql;
 let listenerSql: postgres.Sql;
@@ -39,21 +40,11 @@ beforeEach(async () => {
   folderId = randomUUID();
   messageId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'notify-test', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-    VALUES (${messageId}, ${accountId}, ${folderId}, '100', 'Notify Test')
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "100", subject: "Notify Test" }))}`;
 });
 
 describe("PG LISTEN/NOTIFY: sync_queue triggers", () => {

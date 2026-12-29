@@ -7,6 +7,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, nameHash, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -36,11 +38,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await truncateAll(pgSql);
   accountId = randomUUID();
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'folder-crud', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 });
 
 function queued(): Promise<QueueRow[]> {
@@ -52,9 +50,7 @@ function queued(): Promise<QueueRow[]> {
 
 async function insertFolder(name: string): Promise<string> {
   const id = randomUUID();
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name) VALUES (${id}, ${accountId}, ${name})
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id, account_id: accountId, imap_name: name }))}`;
   return id;
 }
 
@@ -82,7 +78,9 @@ describe("folder create/delete enqueue", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].action).toBe("folder_create");
     expect(rows[0].folder_id).toBe(folderId);
-    expect(rows[0].payload.imap_name).toBe("Archive/2026");
+    expect(sealOf(accountId).openHex("folder.imap_name", rows[0].payload.imap_name)).toBe(
+      "Archive/2026",
+    );
   });
 
   test("the folder reconciliation's own INSERT enqueues nothing", async () => {
@@ -90,9 +88,7 @@ describe("folder create/delete enqueue", () => {
     // the guard, mirroring a folder from the server would ask the server to create it.
     await pgSql.begin(async (tx) => {
       await tx`SET LOCAL postimap.writer = 'sync'`;
-      await tx`
-        INSERT INTO folders (account_id, imap_name) VALUES (${accountId}, 'Discovered')
-      `;
+      await tx`INSERT INTO folders ${tx(sealRow("folders", { account_id: accountId, imap_name: "Discovered" }))}`;
     });
 
     expect(await queued()).toHaveLength(0);
@@ -107,7 +103,7 @@ describe("folder create/delete enqueue", () => {
     const rows = await queued();
     expect(rows).toHaveLength(1);
     expect(rows[0].action).toBe("folder_delete");
-    expect(rows[0].payload.imap_name).toBe("Junk");
+    expect(sealOf(accountId).openHex("folder.imap_name", rows[0].payload.imap_name)).toBe("Junk");
   });
 
   test("the reconciliation's own tombstone enqueues nothing", async () => {
@@ -138,7 +134,7 @@ describe("folder create/delete enqueue", () => {
     const folderId = await insertFolder("Quiet");
     await pgSql`DELETE FROM sync_queue WHERE account_id = ${accountId}`;
 
-    await pgSql`UPDATE folders SET display_name = 'Renamed for display' WHERE id = ${folderId}`;
+    await pgSql`UPDATE folders SET display_name = ${sealOf(accountId).sealText("folder.display_name", "x")} WHERE id = ${folderId}`;
 
     expect(await queued()).toHaveLength(0);
   });
@@ -150,7 +146,7 @@ describe("folder write contract", () => {
 
     await asAppRole(async (tx) => {
       await expect(
-        tx`INSERT INTO folders (account_id, imap_name) VALUES (${accountId}, 'AppMade')`,
+        tx`INSERT INTO folders ${tx(sealRow("folders", { account_id: accountId, imap_name: "AppMade" }))}`,
       ).resolves.toBeDefined();
       await expect(
         tx`UPDATE folders SET deleted_at = now() WHERE id = ${folderId}`,
@@ -165,7 +161,7 @@ describe("folder write contract", () => {
 
     await asAppRole(async (tx) => {
       await expect(
-        tx`UPDATE folders SET imap_name = 'Renamed' WHERE id = ${folderId}`,
+        tx`UPDATE folders SET imap_name_hash = ${nameHash(accountId, "Renamed")} WHERE id = ${folderId}`,
       ).rejects.toThrow(/permission denied/i);
     });
   });

@@ -14,6 +14,8 @@ import {
   insertMirroredFolder,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface PostimapEvent {
@@ -38,6 +40,7 @@ const config: RetentionConfig = {
   purgeFoldersAfterDays: 7,
   auditDays: 90,
   notificationsDays: 90,
+  journalDays: 30,
 };
 
 function daysAgo(days: number): Date {
@@ -66,11 +69,7 @@ beforeEach(async () => {
   await truncateAll(pgSql);
 
   accountId = randomUUID();
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${`retention-${randomUUID()}`}, '127.0.0.1', 993, 'test@test.local',
-      ${Buffer.from([0x00, ...Buffer.from("pass")])}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
   events = [];
   subscription = await listenerSql.listen("postimap_events", (payload) => {
@@ -87,23 +86,42 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
 
     const oldId = randomUUID();
     const recentId = randomUUID();
     const liveId = randomUUID();
 
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, expunged_at)
-      VALUES
-        (${oldId}, ${accountId}, ${folderId}, '1', 'old expunged', ${daysAgo(31)}),
-        (${recentId}, ${accountId}, ${folderId}, '2', 'recent expunged', ${daysAgo(1)}),
-        (${liveId}, ${accountId}, ${folderId}, '3', 'still live', ${null})
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(
+      sealRows("messages", [
+        {
+          id: oldId,
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "1",
+          subject: "old expunged",
+          expunged_at: daysAgo(31),
+        },
+        {
+          id: recentId,
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "2",
+          subject: "recent expunged",
+          expunged_at: daysAgo(1),
+        },
+        {
+          id: liveId,
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "3",
+          subject: "still live",
+          expunged_at: null,
+        },
+      ]),
+    )}`;
 
     const result = await purgeExpired(db, config);
     expect(result.messagesDeleted).toBe(1);
@@ -121,19 +139,13 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
     const messageId = randomUUID();
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "old expunged", expunged_at: daysAgo(31) }))}`;
     await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, expunged_at)
-      VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'old expunged', ${daysAgo(31)})
-    `;
-    await pgSql`
-      INSERT INTO attachments (message_id, filename, data)
-      VALUES (${messageId}, 'a.pdf', ${Buffer.from("x")})
+      INSERT INTO attachments (message_id, content_type) VALUES (${messageId}, 'application/pdf')
     `;
 
     await purgeExpired(db, config);
@@ -149,13 +161,32 @@ describe("PG Integration: retention purge", () => {
 
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name, deleted_at)
-      VALUES
-        (${oldFolderId}, ${accountId}, 'Old', 'Old', ${daysAgo(8)}),
-        (${recentFolderId}, ${accountId}, 'Recent', 'Recent', ${daysAgo(1)}),
-        (${liveFolderId}, ${accountId}, 'INBOX', 'Inbox', ${null})
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(
+          sealRows("folders", [
+            {
+              id: oldFolderId,
+              account_id: accountId,
+              imap_name: "Old",
+              display_name: "Old",
+              deleted_at: daysAgo(8),
+            },
+            {
+              id: recentFolderId,
+              account_id: accountId,
+              imap_name: "Recent",
+              display_name: "Recent",
+              deleted_at: daysAgo(1),
+            },
+            {
+              id: liveFolderId,
+              account_id: accountId,
+              imap_name: "INBOX",
+              display_name: "Inbox",
+              deleted_at: null,
+            },
+          ]),
+        )}`,
     );
 
     const result = await purgeExpired(db, config);
@@ -176,16 +207,20 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name, deleted_at)
-      VALUES (${folderId}, ${accountId}, 'Cascaded', 'Cascaded', ${daysAgo(8)})
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "Cascaded", display_name: "Cascaded", deleted_at: daysAgo(8) }))}`,
     );
-    await pgSql`
-      INSERT INTO messages (account_id, folder_id, imap_uid, subject)
-      VALUES (${accountId}, ${folderId}, '1', 'Goes with the folder'),
-             (${accountId}, ${folderId}, '2', 'So does this one')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(
+      sealRows("messages", [
+        {
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "1",
+          subject: "Goes with the folder",
+        },
+        { account_id: accountId, folder_id: folderId, imap_uid: "2", subject: "So does this one" },
+      ]),
+    )}`;
 
     const result = await purgeExpired(db, config);
 
@@ -199,10 +234,8 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
 
     await pgSql`
@@ -242,17 +275,16 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
 
     // More than the purge job's internal batch size (500), all expunged well past the window.
     const bulkCount = 620;
     await pgSql`
-      INSERT INTO messages (account_id, folder_id, imap_uid, subject, expunged_at)
-      SELECT ${accountId}, ${folderId}, gs::bigint, 'bulk-' || gs, ${daysAgo(31)}
+      INSERT INTO messages (account_id, folder_id, imap_uid, msg_key, envelope, expunged_at)
+      SELECT ${accountId}, ${folderId}, gs::bigint, substring(sha256(gs::text::bytea) FROM 1 FOR 16),
+             ${sealOf(accountId).sealJson("message.envelope", {})}, ${daysAgo(31)}
       FROM generate_series(1, ${bulkCount}) AS gs
     `;
 
@@ -269,16 +301,11 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, expunged_at)
-      VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'old expunged', ${daysAgo(31)})
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "old expunged", expunged_at: daysAgo(31) }))}`;
 
     const controller = new AbortController();
     controller.abort();
@@ -293,16 +320,11 @@ describe("PG Integration: retention purge", () => {
     const folderId = randomUUID();
     await insertMirroredFolder(
       pgSql,
-      (tx) => tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-    `,
+      (tx) =>
+        tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`,
     );
     const messageId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, expunged_at)
-      VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'old expunged', ${daysAgo(31)})
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "old expunged", expunged_at: daysAgo(31) }))}`;
     await purgeExpired(db, config);
 
     // Filtered by op, not just id: the INSERT above also fires a message event for this

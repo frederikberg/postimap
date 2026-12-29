@@ -3,6 +3,8 @@ import type { Kysely } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import type { ServerCapabilities } from "../imap/capabilities.js";
+import type { AccountSeal } from "../keys/account-seal.js";
+import { OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 
 const log = createLogger("folder-sync");
@@ -99,7 +101,7 @@ export async function discoverFolders(
         if (!client.usable) {
           throw err;
         }
-        log.warn({ folder: folder.imapName, err }, "Failed to read mailboxId");
+        log.warn({ err }, "Failed to read a mailbox's id");
       }
     }
   }
@@ -149,29 +151,35 @@ export interface FolderSyncResult {
  */
 export async function syncFoldersToPg(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
   remoteFolders: FolderInfo[],
   capabilities: ServerCapabilities,
 ): Promise<FolderSyncResult> {
+  const accountId = seal.accountId;
   const result: FolderSyncResult = { created: [], undeleted: [], softDeleted: [], renamed: [] };
 
   // Folders the consumer has asked to create or delete, whose request has not reached the
   // server yet. Reconciling those against LIST would undo the request.
   const pendingOps = await getPendingFolderOps(db, accountId);
 
-  const existingRows = await db
+  const storedRows = await db
     .selectFrom("folders")
-    .selectAll()
+    .select(["id", "imap_name", "mailbox_id", "deleted_at"])
     .where("account_id", "=", accountId)
     .execute();
+  const existingRows = storedRows.map((row) => ({
+    ...row,
+    imap_name: seal.openText("folder.imap_name", row.imap_name),
+  }));
 
   const hasLiveFolders = existingRows.some((r) => r.deleted_at === null);
   if (remoteFolders.length === 0 && hasLiveFolders) {
     // A LIST that comes back empty for an account known to have folders is far more
     // likely a flaky or partial response than a mailbox that was actually emptied out --
     // treat it as a sync error, never as license to soft-delete every folder at once.
-    throw new Error(
-      `LIST returned zero folders for account ${accountId}, which has existing folders -- refusing to soft-delete all of them`,
+    throw new OperationError(
+      "LIST returned zero folders for an account which has existing folders -- refusing to soft-delete all of them",
+      "server_refused",
     );
   }
 
@@ -190,6 +198,11 @@ export async function syncFoldersToPg(
       .map((r) => [r.mailbox_id, r]),
   );
   const remoteNames = new Set(remoteFolders.map((f) => f.imapName));
+
+  const nameColumns = (name: string) => ({
+    imap_name: seal.sealText("folder.imap_name", name),
+    imap_name_hash: seal.hash("folder.imap_name", name),
+  });
 
   await withSyncWriter(db, async (trx) => {
     for (const remote of remoteFolders) {
@@ -230,7 +243,7 @@ export async function syncFoldersToPg(
           .where("id", "=", tombstoned.id)
           .execute();
         result.undeleted.push(remote.imapName);
-        log.info({ folder: remote.imapName }, "Folder reappeared, cleared soft-delete");
+        log.info({ folderId: tombstoned.id }, "Folder reappeared, cleared soft-delete");
         continue;
       }
 
@@ -238,14 +251,11 @@ export async function syncFoldersToPg(
       if (capabilities.mailboxId && remote.mailboxId) {
         const renamedFrom = liveByMailboxId.get(remote.mailboxId);
         if (renamedFrom && !remoteNames.has(renamedFrom.imap_name)) {
-          log.info(
-            { from: renamedFrom.imap_name, to: remote.imapName },
-            "Folder rename detected via MAILBOXID",
-          );
+          log.info({ folderId: renamedFrom.id }, "Folder rename detected via MAILBOXID");
           await trx
             .updateTable("folders")
             .set({
-              imap_name: remote.imapName,
+              ...nameColumns(remote.imapName),
               separator: remote.separator,
               special_use: remote.specialUse ?? null,
               subscribed: remote.subscribed,
@@ -258,19 +268,20 @@ export async function syncFoldersToPg(
       }
 
       // New folder
-      await trx
+      const inserted = await trx
         .insertInto("folders")
         .values({
           account_id: accountId,
-          imap_name: remote.imapName,
+          ...nameColumns(remote.imapName),
           separator: remote.separator,
           special_use: remote.specialUse ?? null,
           subscribed: remote.subscribed,
           mailbox_id: remote.mailboxId ?? null,
         })
-        .execute();
+        .returning("id")
+        .executeTakeFirstOrThrow();
       result.created.push(remote.imapName);
-      log.info({ folder: remote.imapName }, "New folder created");
+      log.info({ folderId: inserted.id }, "New folder created");
     }
 
     // Soft-delete folders that are live in PG but no longer on the server
@@ -287,7 +298,7 @@ export async function syncFoldersToPg(
           .where("id", "=", existing.id)
           .execute();
         result.softDeleted.push(existing.imap_name);
-        log.info({ folder: existing.imap_name }, "Folder soft-deleted (no longer on server)");
+        log.info({ folderId: existing.id }, "Folder soft-deleted (no longer on server)");
       }
     }
   });

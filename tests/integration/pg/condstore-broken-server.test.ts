@@ -15,6 +15,8 @@ import {
   insertMirroredFolder,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 /**
  * Simulates a server (Zoho in production) that advertises and ENABLEs CONDSTORE but
@@ -79,30 +81,19 @@ beforeEach(async () => {
   await truncateAll(pgSql);
   accountId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${`broken-condstore-${randomUUID().slice(0, 8)}`}, '127.0.0.1', 11143,
-      'test@test.local', ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 });
 
 async function insertFolder(folderId: string, imapName: string): Promise<void> {
   await insertMirroredFolder(
     pgSql,
     (tx) =>
-      tx`
-      INSERT INTO folders (id, account_id, imap_name, display_name, special_use, uidvalidity, uidnext, highestmodseq)
-      VALUES (${folderId}, ${accountId}, ${imapName}, ${imapName}, NULL, '1', '3', '1790852409189002200')
-    `,
+      tx`INSERT INTO folders ${tx(sealRow("folders", { id: folderId, account_id: accountId, imap_name: imapName, display_name: imapName, special_use: null, uidvalidity: "1", uidnext: "3", highestmodseq: "1790852409189002200" }))}`,
   );
 }
 
 async function insertKnownMessage(folderId: string, uid: number, isSeen: boolean): Promise<void> {
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, from_addr, is_seen, modseq)
-    VALUES (${randomUUID()}, ${accountId}, ${folderId}, ${String(uid)}, 'Test Subject', 'from@test.local',
-      ${isSeen}, NULL)
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: randomUUID(), account_id: accountId, folder_id: folderId, imap_uid: String(uid), subject: "Test Subject", from_addr: "from@test.local", is_seen: isSeen, modseq: null }))}`;
 }
 
 describe("InboundSync: a server whose CHANGEDSINCE responses never carry MODSEQ", () => {
@@ -129,7 +120,7 @@ describe("InboundSync: a server whose CHANGEDSINCE responses never carry MODSEQ"
       uidplus: false,
       mailboxId: false,
     };
-    const sync = new InboundSync(client, db, accountId, capabilities);
+    const sync = new InboundSync(client, db, sealOf(accountId), capabilities);
 
     const result = await sync.syncFolder(folderId, "INBOX");
 
@@ -141,7 +132,10 @@ describe("InboundSync: a server whose CHANGEDSINCE responses never carry MODSEQ"
     expect(capabilities.condstoreUnreliable).toBe(true);
     expect(capabilities.condstore).toBe(false);
 
-    const accountRow = await pgSql`SELECT capabilities FROM accounts WHERE id = ${accountId}`;
+    const accountRow = await openRows(
+      "accounts",
+      pgSql`SELECT * FROM accounts WHERE id = ${accountId}`,
+    );
     expect(accountRow[0].capabilities.condstoreUnreliable).toBe(true);
 
     const folderRow = await pgSql`SELECT highestmodseq FROM folders WHERE id = ${folderId}`;
@@ -173,7 +167,7 @@ describe("InboundSync: a server whose CHANGEDSINCE responses never carry MODSEQ"
       uidplus: false,
       mailboxId: false,
     };
-    const sync = new InboundSync(client, db, accountId, capabilities);
+    const sync = new InboundSync(client, db, sealOf(accountId), capabilities);
 
     const result = await sync.syncFolder(folderId, "INBOX");
 
@@ -204,7 +198,7 @@ describe("InboundSync: a server whose CHANGEDSINCE responses never carry MODSEQ"
       uidplus: false,
       mailboxId: false,
     };
-    const sync = new InboundSync(client, db, accountId, capabilities);
+    const sync = new InboundSync(client, db, sealOf(accountId), capabilities);
 
     await sync.syncFolder(folder1, "INBOX");
     expect(capabilities.condstoreUnreliable).toBe(true);

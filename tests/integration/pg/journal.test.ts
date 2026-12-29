@@ -6,12 +6,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
-import {
-  type MailFixture,
-  sealedLike,
-  seedMailAccount,
-  seedMessage,
-} from "../../setup/sealed-fixtures.js";
+import { type MailFixture, seedMailAccount, seedMessage } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -100,7 +96,7 @@ describe("journal", () => {
       await tx`SET LOCAL postimap.backfill = 'on'`;
       await tx`
         INSERT INTO messages (account_id, folder_id, imap_uid, msg_key, envelope)
-        VALUES (${mail.accountId}, ${mail.folderId}, 7, ${Buffer.alloc(16, 7)}, ${sealedLike("old mail")})
+        VALUES (${mail.accountId}, ${mail.folderId}, 7, ${Buffer.alloc(16, 7)}, ${sealOf(mail.accountId).sealJson("message.envelope", { subject: "old mail" })})
       `;
     });
     const id = await seedMessage(pgSql, mail, 8);
@@ -108,7 +104,7 @@ describe("journal", () => {
     await pgSql.begin(async (tx) => {
       await tx`SET LOCAL postimap.writer = 'sync'`;
       await tx`SET LOCAL postimap.rekey = 'on'`;
-      await tx`UPDATE messages SET envelope = ${sealedLike("envelope 8")} WHERE id = ${id}`;
+      await tx`UPDATE messages SET envelope = ${sealOf(mail.accountId).sealJson("message.envelope", { subject: "8" })} WHERE id = ${id}`;
     });
 
     const lines = (await linesAfter(0, 0)).filter((line) => line.type === "message");

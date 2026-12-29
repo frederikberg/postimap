@@ -31,7 +31,7 @@ export async function createFolder(client: ImapFlow, path: string): Promise<Fold
     return { success: true };
   } catch (err) {
     if (isAlreadyExists(err)) {
-      log.info({ path }, "Mailbox already exists, treating create as satisfied");
+      log.info("Mailbox already exists, treating create as satisfied");
       return { success: true };
     }
     throw err;
@@ -54,7 +54,7 @@ export async function deleteFolder(client: ImapFlow, path: string): Promise<Fold
     return { success: true };
   } catch (err) {
     if (isNonExistent(err)) {
-      log.info({ path }, "Mailbox already absent, treating delete as satisfied");
+      log.info("Mailbox already absent, treating delete as satisfied");
       return { success: true };
     }
     throw err;

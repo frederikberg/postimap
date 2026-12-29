@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
+import { type AccountSeal, LockedError } from "../keys/account-seal.js";
 import { createLogger } from "../util/logger.js";
 import type { CollectionKind, DavClient, SyncCollectionEntry } from "./client.js";
 import { type ParsedDavObject, parseObject } from "./codec.js";
@@ -8,9 +9,9 @@ import { getPendingHrefs } from "./loop-guard.js";
 
 const log = createLogger("dav-collection-sync");
 
+/** A `dav_collections` row with its address opened. */
 export interface CollectionRow {
   id: string;
-  account_id: string;
   href: string | null;
   kind: string;
   sync_tier: string | null;
@@ -32,23 +33,51 @@ function add(a: CollectionSyncResult, b: CollectionSyncResult): CollectionSyncRe
   };
 }
 
-export function parsedColumns(p: ParsedDavObject) {
+/** Everything of an object that is worked out from its data, its text sealed in one value. */
+export function parsedColumns(seal: AccountSeal, data: string, p: ParsedDavObject) {
   return {
-    uid: p.uid,
+    uid_hash: p.uid === null ? null : seal.hash("dav_object.uid", p.uid),
+    envelope: seal.sealJson("dav_object.envelope", {
+      uid: p.uid,
+      summary: p.summary,
+      tz: p.dtstartTz,
+      organizer: p.organizer,
+      attendees: p.attendees,
+      emails: p.emails,
+    }),
     component: p.component,
-    summary: p.summary,
     dtstart: p.dtstart,
     dtend: p.dtend,
-    dtstart_tz: p.dtstartTz,
     all_day: p.allDay,
     is_recurring: p.isRecurring,
     has_exceptions: p.hasExceptions,
-    status: p.status,
+    is_group: p.isGroup,
+    status: statusWord(p.status),
     sequence: p.sequence,
-    organizer: p.organizer,
-    attendees: p.attendees ? JSON.stringify(p.attendees) : null,
-    emails: p.emails,
     last_modified: p.lastModified,
+    size_bytes: Buffer.byteLength(data),
+  };
+}
+
+/** The column is readable, so only a word of the kind the standard has goes into it. */
+function statusWord(status: string | null): string | null {
+  const word = status?.trim().toUpperCase();
+  return word && /^[A-Z-]{1,20}$/.test(word) ? word : null;
+}
+
+/** The body of an object with its digest and everything worked out from it. */
+export function contentColumns(seal: AccountSeal, data: string, kind: CollectionKind) {
+  return {
+    data: seal.sealText("dav_object.data", data),
+    data_digest: seal.digest("dav_object.data", data),
+    ...parsedColumns(seal, data, parseObject(data, kind)),
+  };
+}
+
+export function hrefColumns(seal: AccountSeal, href: string) {
+  return {
+    href: seal.sealText("dav_object.href", href),
+    href_hash: seal.hash("dav_object.href", href),
   };
 }
 
@@ -65,6 +94,7 @@ export function parsedColumns(p: ParsedDavObject) {
  */
 async function applyEntries(
   db: Kysely<Database>,
+  seal: AccountSeal,
   collection: CollectionRow,
   entries: SyncCollectionEntry[],
   backfill: boolean,
@@ -86,7 +116,7 @@ async function applyEntries(
               .updateTable("dav_objects")
               .set({ deleted_at: new Date() })
               .where("collection_id", "=", collection.id)
-              .where("href", "=", entry.href)
+              .where("href_hash", "=", seal.hash("dav_object.href", entry.href))
               .where("deleted_at", "is", null)
               .executeTakeFirst();
             if ((result.numUpdatedRows ?? 0n) > 0n) tombstoned++;
@@ -96,47 +126,51 @@ async function applyEntries(
           if (entry.status >= 400 || entry.data === null) {
             errors++;
             log.warn(
-              { href: entry.href, status: entry.status, collectionId: collection.id },
+              { status: entry.status, collectionId: collection.id },
               "DAV entry carried no body",
             );
             continue;
           }
 
-          const cols = parsedColumns(parseObject(entry.data, kind));
+          const digest = seal.digest("dav_object.data", entry.data);
           const existing = await trx
             .selectFrom("dav_objects")
-            .select("id")
+            .select(["id", "data_digest", "envelope"])
             .where("collection_id", "=", collection.id)
-            .where("href", "=", entry.href)
+            .where("href_hash", "=", seal.hash("dav_object.href", entry.href))
             .executeTakeFirst();
 
           if (existing) {
             await trx
               .updateTable("dav_objects")
-              .set({ etag: entry.etag, data: entry.data, deleted_at: null, ...cols })
+              .set({
+                etag: entry.etag,
+                deleted_at: null,
+                // The same data sealed again would be other bytes, and so a change.
+                ...(existing.envelope && existing.data_digest.equals(digest)
+                  ? {}
+                  : contentColumns(seal, entry.data, kind)),
+              })
               .where("id", "=", existing.id)
               .execute();
           } else {
             await trx
               .insertInto("dav_objects")
               .values({
-                account_id: collection.account_id,
+                account_id: seal.accountId,
                 collection_id: collection.id,
-                href: entry.href,
                 etag: entry.etag,
                 kind,
-                data: entry.data,
-                ...cols,
+                ...hrefColumns(seal, entry.href),
+                ...contentColumns(seal, entry.data, kind),
               })
               .execute();
           }
           upserted++;
         } catch (err) {
+          if (err instanceof LockedError) throw err;
           errors++;
-          log.error(
-            { err, href: entry.href, collectionId: collection.id },
-            "Failed to apply a DAV entry",
-          );
+          log.error({ err, collectionId: collection.id }, "Failed to apply a DAV entry");
         }
       }
     },
@@ -172,6 +206,7 @@ async function multigetAll(
  */
 export async function backfillCollection(
   db: Kysely<Database>,
+  seal: AccountSeal,
   client: DavClient,
   collection: CollectionRow,
   multigetChunk: number,
@@ -180,7 +215,7 @@ export async function backfillCollection(
   if (!collection.href) return EMPTY_RESULT;
   const href = collection.href;
   const kind = collection.kind as CollectionKind;
-  const pending = await getPendingHrefs(db, collection.account_id);
+  const pending = await getPendingHrefs(db, seal);
 
   const etags = await client.listEtags(href);
   await withSyncWriter(db, (trx) =>
@@ -195,7 +230,7 @@ export async function backfillCollection(
   const hrefs = [...etags.keys()];
   for (let i = 0; i < hrefs.length; i += multigetChunk) {
     const fetched = await client.multiget(href, hrefs.slice(i, i + multigetChunk), kind);
-    result = add(result, await applyEntries(db, collection, fetched, true, pending));
+    result = add(result, await applyEntries(db, seal, collection, fetched, true, pending));
   }
 
   let newToken: string | null = null;
@@ -206,7 +241,7 @@ export async function backfillCollection(
       .filter((e) => e.status < 400 && e.etag !== etags.get(e.href))
       .map((e) => e.href);
     const fetched = await multigetAll(client, href, kind, changed, multigetChunk);
-    result = add(result, await applyEntries(db, collection, fetched, true, pending));
+    result = add(result, await applyEntries(db, seal, collection, fetched, true, pending));
   }
 
   await withSyncWriter(db, (trx) =>
@@ -219,6 +254,7 @@ export async function backfillCollection(
         last_synced_at: new Date(),
         last_full_reconcile_at: new Date(),
         sync_error: null,
+        sync_error_class: null,
       })
       .where("id", "=", collection.id)
       .execute(),
@@ -235,6 +271,7 @@ export async function backfillCollection(
  */
 export async function syncCollectionIncremental(
   db: Kysely<Database>,
+  seal: AccountSeal,
   client: DavClient,
   collection: CollectionRow,
   serverCtag: string | null,
@@ -244,7 +281,7 @@ export async function syncCollectionIncremental(
   const kind = collection.kind as CollectionKind;
 
   if (collection.sync_tier !== "sync") {
-    const result = await fullEtagDiff(db, client, collection);
+    const result = await fullEtagDiff(db, seal, client, collection);
     await storeProgress(db, collection.id, { ctag: serverCtag });
     return result;
   }
@@ -253,7 +290,7 @@ export async function syncCollectionIncremental(
   const sync = await client.syncCollectionReport(href, kind, token ?? "");
   if (sync.tokenInvalid) {
     log.warn({ collectionId: collection.id }, "Stored sync-token no longer valid, reconciling");
-    const result = await fullEtagDiff(db, client, collection);
+    const result = await fullEtagDiff(db, seal, client, collection);
     const fresh = await client.syncCollectionReport(href, kind, "", false);
     await storeProgress(db, collection.id, { sync_token: fresh.syncToken, ctag: serverCtag });
     return result;
@@ -261,13 +298,20 @@ export async function syncCollectionIncremental(
 
   // A server that honours sync-collection but not inline data answers 2xx without a
   // body; fetch those the ordinary way rather than treating them as errors.
-  const pending = await getPendingHrefs(db, collection.account_id);
+  const pending = await getPendingHrefs(db, seal);
   const withBody = sync.entries.filter((e) => e.status >= 400 || e.data !== null);
   const bodiless = sync.entries
     .filter((e) => e.status < 400 && e.data === null && !pending.has(e.href))
     .map((e) => e.href);
   const fetched = await multigetAll(client, href, kind, bodiless, 50);
-  const result = await applyEntries(db, collection, [...withBody, ...fetched], false, pending);
+  const result = await applyEntries(
+    db,
+    seal,
+    collection,
+    [...withBody, ...fetched],
+    false,
+    pending,
+  );
   await storeProgress(db, collection.id, { sync_token: sync.syncToken, ctag: serverCtag });
   return result;
 }
@@ -279,11 +323,12 @@ export async function syncCollectionIncremental(
  */
 export async function fullReconcile(
   db: Kysely<Database>,
+  seal: AccountSeal,
   client: DavClient,
   collection: CollectionRow,
   serverCtag: string | null,
 ): Promise<CollectionSyncResult> {
-  const result = await fullEtagDiff(db, client, collection);
+  const result = await fullEtagDiff(db, seal, client, collection);
   await storeProgress(db, collection.id, {
     ctag: serverCtag,
     last_full_reconcile_at: new Date(),
@@ -293,12 +338,13 @@ export async function fullReconcile(
 
 async function fullEtagDiff(
   db: Kysely<Database>,
+  seal: AccountSeal,
   client: DavClient,
   collection: CollectionRow,
 ): Promise<CollectionSyncResult> {
   if (!collection.href) return EMPTY_RESULT;
   const kind = collection.kind as CollectionKind;
-  const pending = await getPendingHrefs(db, collection.account_id);
+  const pending = await getPendingHrefs(db, seal);
 
   const serverEtags = await client.listEtags(collection.href);
   const localRows = await db
@@ -308,7 +354,9 @@ async function fullEtagDiff(
     .where("deleted_at", "is", null)
     .where("href", "is not", null)
     .execute();
-  const localByHref = new Map(localRows.map((r) => [r.href as string, r.etag]));
+  const localByHref = new Map(
+    localRows.map((r) => [seal.openText("dav_object.href", r.href as Buffer), r.etag]),
+  );
 
   const changedHrefs: string[] = [];
   for (const [href, etag] of serverEtags) {
@@ -324,7 +372,7 @@ async function fullEtagDiff(
     entries.push({ href, status: 404, etag: null, data: null });
   }
 
-  return applyEntries(db, collection, entries, false, pending);
+  return applyEntries(db, seal, collection, entries, false, pending);
 }
 
 async function storeProgress(
@@ -335,7 +383,7 @@ async function storeProgress(
   await withSyncWriter(db, (trx) =>
     trx
       .updateTable("dav_collections")
-      .set({ ...values, last_synced_at: new Date(), sync_error: null })
+      .set({ ...values, last_synced_at: new Date(), sync_error: null, sync_error_class: null })
       .where("id", "=", collectionId)
       .execute(),
   );

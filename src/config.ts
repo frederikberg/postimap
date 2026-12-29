@@ -33,6 +33,26 @@ const PostImapConfigSchema = z.object({
         "database.idle_timeout_seconds must be below database.query_timeout_seconds, or idle pooled connections are closed as silent ones",
       path: ["idle_timeout_seconds"],
     }),
+  keeper: z
+    .object({
+      host: z.string().min(1),
+      port: z.number().int().positive(),
+      gate: z.enum(["secret", "kubernetes"]),
+      secret_file: z.string(),
+      token_file: z.string(),
+      recipient_port: z.number().int().positive(),
+      poll_seconds: z.number().int().positive(),
+      request_timeout_seconds: z.number().int().positive(),
+      patience_seconds: z.number().int().nonnegative(),
+    })
+    .refine((keeper) => keeper.gate !== "secret" || keeper.secret_file !== "", {
+      message: "keeper.secret_file is required with keeper.gate = secret",
+      path: ["secret_file"],
+    })
+    .refine((keeper) => keeper.gate !== "kubernetes" || keeper.token_file !== "", {
+      message: "keeper.token_file is required with keeper.gate = kubernetes",
+      path: ["token_file"],
+    }),
   imap: z.object({
     tls_reject_unauthorized: z.boolean(),
   }),
@@ -59,6 +79,7 @@ const PostImapConfigSchema = z.object({
     purge_folders_after_days: z.number().int().positive(),
     audit_days: z.number().int().positive(),
     notifications_days: z.number().int().positive(),
+    journal_days: z.number().int().positive(),
     purge_dav_objects_after_days: z.number().int().positive(),
     purge_dav_collections_after_days: z.number().int().positive(),
   }),
@@ -81,10 +102,6 @@ const PostImapConfigSchema = z.object({
   health: z.object({
     port: z.number().int().positive(),
   }),
-  encryption_key: z
-    .string()
-    .optional()
-    .transform((val) => (val === "" ? undefined : val)),
 });
 
 export type PostImapConfig = z.infer<typeof PostImapConfigSchema>;

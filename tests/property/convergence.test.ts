@@ -9,6 +9,7 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../setup/e2e-helpers.js";
+import { sealOf } from "../setup/test-keys.js";
 
 let ctx: E2EContext;
 const suffix = randomUUID().slice(0, 8);
@@ -32,7 +33,12 @@ describe("Property: convergence", () => {
     await directClient.append("INBOX", rawMsg, []);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const initialResult = await inbound.fullSync(ctx.folderId, "INBOX");
     expect(initialResult.errors).toEqual([]);
     expect(initialResult.newMessages).toBe(1);

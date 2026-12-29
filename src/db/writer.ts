@@ -1,4 +1,4 @@
-import type { Kysely } from "kysely";
+import type { Kysely, RawBuilder } from "kysely";
 import { sql } from "kysely";
 import type { Database } from "./schema.js";
 
@@ -10,6 +10,13 @@ export interface SyncWriterOptions {
    * folder's backfill completes, which fires the single sync_complete event instead.
    */
   backfill?: boolean;
+  /**
+   * Marks the journal lines of the transaction as being about mail mirrored again after the
+   * server renumbered its folder, so that a consumer does not announce it as new.
+   */
+  replay?: boolean;
+  /** The transaction only moves values to another key: nothing about the rows changed. */
+  rekey?: boolean;
 }
 
 /**
@@ -31,6 +38,19 @@ export async function withSyncWriter<T>(
     if (options.backfill) {
       await sql`SET LOCAL postimap.backfill = 'on'`.execute(trx);
     }
+    if (options.replay) {
+      await sql`SET LOCAL postimap.replay = 'on'`.execute(trx);
+    }
+    if (options.rekey) {
+      await sql`SET LOCAL postimap.rekey = 'on'`.execute(trx);
+    }
     return fn(trx);
   });
+}
+
+/** A list of hashes as a `bytea[]` parameter. */
+export function hashArray(hashes: Buffer[]): RawBuilder<Buffer[]> {
+  return sql<
+    Buffer[]
+  >`${`{${hashes.map((hash) => `"\\\\x${hash.toString("hex")}"`).join(",")}}`}::bytea[]`;
 }

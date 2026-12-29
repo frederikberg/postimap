@@ -1,6 +1,4 @@
 import type { Kysely } from "kysely";
-import { decryptPassword } from "../crypto.js";
-import { encryptStoredCredentials } from "../db/credentials.js";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
 import {
@@ -12,8 +10,11 @@ import {
   selectSyncTier,
 } from "../imap/capabilities.js";
 import { ImapClient } from "../imap/pool.js";
+import { type AccountSeal, LockedError } from "../keys/account-seal.js";
+import type { KeyVault } from "../keys/vault.js";
 import { discoverFolders, type FolderInfo, syncFoldersToPg } from "../protocol/folder-sync.js";
 import { SyncAbortedError, throwIfAborted } from "../util/abort.js";
+import { type Failure, failureOf, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay } from "../util/retry.js";
 import { IdleWatcher, type IdleWatcherConfig } from "./idle-watcher.js";
@@ -24,18 +25,23 @@ import { updateSyncState } from "./sync-state.js";
 
 const log = createLogger("account-sync");
 
-export type AccountState = "created" | "syncing" | "active" | "error" | "disabled";
+export type AccountState = "created" | "syncing" | "active" | "error" | "locked" | "disabled";
 
 const MAX_BACKOFF_MS = 300_000;
 const BASE_BACKOFF_MS = 2_000;
 
-interface AccountRow {
-  id: string;
-  imap_host: string;
-  imap_port: number;
-  imap_user: string;
-  imap_password: Buffer;
-  is_active: boolean;
+/** One server's part of `accounts.connection`. */
+export interface ServerLogin {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+}
+
+/** What `accounts.connection` holds. */
+export interface AccountConnection {
+  imap: ServerLogin;
+  smtp: ServerLogin | null;
 }
 
 export class AccountSync {
@@ -48,10 +54,13 @@ export class AccountSync {
   private retryAttempt = 0;
   private stopped = false;
   private syncing = false;
+  /** Locked, and already waiting for the keys. */
+  private waiting = false;
+  private readonly seal: AccountSeal;
   /**
-   * Cancels an in-flight start() or periodicSync() so stop() can return promptly instead
-   * of waiting out a full-folder sync that can run tens of seconds. Only ever aborted by
-   * stop() itself -- retries reuse this same instance and must not be cut short.
+   * Cancels an in-flight start() or periodicSync() so stop() and lock() can return promptly
+   * instead of waiting out a full-folder sync that can run tens of seconds. Aborted only by
+   * them; lock() puts a fresh one in its place for the run that follows the unlock.
    */
   private abortController = new AbortController();
   /**
@@ -69,7 +78,6 @@ export class AccountSync {
       SYNC_INTERVAL_SECONDS: number;
       IDLE_RESTART_SECONDS: number;
       IMAP_TLS_REJECT_UNAUTHORIZED: boolean;
-      ENCRYPTION_KEY?: string;
       /**
        * Folder names watched via IDLE. Each one opens its own dedicated IMAP connection
        * (a protocol limitation -- IDLE occupies the whole connection), so this is what
@@ -81,10 +89,15 @@ export class AccountSync {
       MAX_MESSAGE_BYTES?: number;
       FULL_TIER_MAX_SKIP_SECONDS: number;
     },
-    _databaseUrl: string,
+    private vault: KeyVault,
     private outboundProcessor: OutboundProcessor,
     private outboxProcessor: OutboxProcessor,
-  ) {}
+  ) {
+    this.seal = vault.seal(accountId);
+    vault.onLoss(accountId, () => {
+      this.lock().catch((err) => log.error({ err, accountId }, "Pausing a locked account failed"));
+    });
+  }
 
   async start(): Promise<void> {
     if (this.stopped) return;
@@ -102,35 +115,27 @@ export class AccountSync {
     const signal = this.abortController.signal;
 
     try {
-      await this.transitionState("syncing");
-
-      // Read account credentials from PG
-      const account = await this.getAccountRow();
+      const account = await this.db
+        .selectFrom("accounts")
+        .select(["is_active", "connection"])
+        .where("id", "=", this.accountId)
+        .executeTakeFirst();
       if (!account?.is_active) {
         await this.transitionState("disabled");
         return;
       }
 
-      // Bring credentials up to the configured encryption format. The row already read
-      // stays valid either way -- the format byte is authoritative on read.
-      const reEncrypted = await encryptStoredCredentials(
-        this.db,
-        this.accountId,
-        this.config.ENCRYPTION_KEY,
-      );
-      if (reEncrypted.length > 0) {
-        log.info(
-          { accountId: this.accountId, columns: reEncrypted },
-          "Encrypted plaintext credentials at rest",
-        );
-      }
+      // First of all: without keys there is nothing to connect with and nothing to write.
+      await this.vault.acquire(this.accountId);
+      throwIfAborted(signal);
+      await this.transitionState("syncing");
 
-      // Create IMAP client and connect
+      const { imap } = this.seal.openJson<AccountConnection>(
+        "account.connection",
+        account.connection,
+      );
       this.imapClient = new ImapClient({
-        host: account.imap_host,
-        port: account.imap_port,
-        user: account.imap_user,
-        password: decryptPassword(account.imap_password, this.config.ENCRYPTION_KEY),
+        ...imap,
         tls: { rejectUnauthorized: this.config.IMAP_TLS_REJECT_UNAUTHORIZED },
       });
 
@@ -142,11 +147,11 @@ export class AccountSync {
       // detection every start -- the server's advertised CAPABILITY list will keep
       // claiming CONDSTORE support regardless of what an earlier run learned the hard way.
       this.capabilities = detectCapabilities(this.imapClient.client);
-      const cachedCapabilities = await getCachedCapabilities(this.db, this.accountId);
+      const cachedCapabilities = await getCachedCapabilities(this.db, this.seal);
       if (cachedCapabilities?.condstoreUnreliable) {
         markCondstoreUnreliable(this.capabilities);
       }
-      await cacheCapabilities(this.db, this.accountId, this.capabilities);
+      await cacheCapabilities(this.db, this.seal, this.capabilities);
 
       // Discover and sync folders
       const remoteFolders = await this.discoverAndSyncFolders();
@@ -164,7 +169,7 @@ export class AccountSync {
       const inbound = new InboundSync(
         this.imapClient,
         this.db,
-        this.accountId,
+        this.seal,
         this.capabilities,
         this.config.MAX_MESSAGE_BYTES,
         this.config.FULL_TIER_MAX_SKIP_SECONDS * 1_000,
@@ -194,12 +199,15 @@ export class AccountSync {
         totalErrors += result.errors.length;
         foldersSynced++;
         if (result.connectionLost) {
-          throw new Error(`IMAP connection lost during initial sync of folder ${folder.imap_name}`);
+          throw new OperationError(
+            `IMAP connection lost during initial sync of folder ${folder.imap_name}`,
+            "host_unreachable",
+          );
         }
         // Per folder, not once at the end. An initial backfill can run for hours, and
         // sync_state is the SQL-native way an operator watches it -- updated only after the
         // whole loop, it shows nothing moving at all for the entire run.
-        await updateSyncState(this.db, this.accountId, {
+        await updateSyncState(this.db, this.seal, {
           syncTier: tier,
           foldersSynced,
           foldersTotal: folders.length,
@@ -212,7 +220,7 @@ export class AccountSync {
 
       // Start IDLE watcher for folders with IDLE support
       if (this.capabilities.idle && remoteFolders.length > 0) {
-        await this.startIdleWatcher(account);
+        await this.startIdleWatcher(imap);
       }
       // Unconditional: a server without IDLE still owes every folder a seeded preference
       // and an honest status. Gating this on the watcher existing left `idle_folders`
@@ -238,27 +246,80 @@ export class AccountSync {
       );
     } catch (err) {
       if (err instanceof SyncAbortedError) {
-        // stop() is already in progress and owns the final state transition -- a
-        // cancelled start is not a failure worth an error state or a retry.
-        log.info({ accountId: this.accountId }, "Account sync start aborted (shutdown)");
+        // stop() or lock() is already in progress and owns what happens next -- a cancelled
+        // start is not a failure worth an error state or a retry.
+        log.info({ accountId: this.accountId }, "Account sync start cut short");
         return;
       }
-
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, accountId: this.accountId }, "Account sync startup failed");
-
-      await updateSyncState(this.db, this.accountId, {
-        errorCount: this.retryAttempt + 1,
-        lastError: errMsg,
-      });
-
-      await this.transitionState("error", errMsg);
-      // The retry builds a new connection, so one left open here would never be used again
-      // while still holding a server slot and reconnecting on its own for as long as the
-      // process lives.
-      await this.cleanupForRetry();
-      this.scheduleRetry();
+      await this.fail(err, "Account sync startup failed");
     }
+  }
+
+  /**
+   * A run ended early. Without keys that is no failure: nothing is counted or written, and
+   * the account goes on when they arrive. Anything else is retried with backoff.
+   */
+  private async fail(err: unknown, message: string): Promise<void> {
+    if (err instanceof LockedError || !this.seal.available) {
+      if (err instanceof LockedError && err.reason === "unreachable") {
+        log.warn({ accountId: this.accountId }, "The keeper cannot be reached, waiting for it");
+      }
+      await this.waitForKeys();
+      return;
+    }
+
+    const failure = failureOf(err);
+    log.error({ err, accountId: this.accountId }, message);
+    try {
+      await updateSyncState(this.db, this.seal, {
+        errorCount: this.retryAttempt + 1,
+        lastError: failure,
+      });
+      await this.transitionState("error", failure);
+    } catch (lateErr) {
+      if (!(lateErr instanceof LockedError)) throw lateErr;
+      await this.waitForKeys();
+      return;
+    }
+    // The retry builds a new connection, so one left open here would never be used again
+    // while still holding a server slot and reconnecting on its own for as long as the
+    // process lives.
+    await this.cleanupForRetry();
+    this.scheduleRetry();
+  }
+
+  /**
+   * The keys of a running account were dropped: end what is under way and hold nothing open.
+   * Whatever a run had not finished is found again by the next one, since a folder's state
+   * is recorded only behind its last message.
+   */
+  private async lock(): Promise<void> {
+    if (this.stopped || this.waiting) return;
+    this.abortController.abort();
+    if (this.currentRun) await this.currentRun.catch(() => {});
+    if (this.stopped) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    await this.waitForKeys();
+  }
+
+  /** Close everything, say `locked`, and start over once the keys are held. */
+  private async waitForKeys(): Promise<void> {
+    if (this.waiting) return;
+    this.waiting = true;
+    await this.cleanupForRetry();
+    if (this.stopped) return;
+    await this.transitionState("locked");
+    void this.vault.whenHeld(this.accountId).then(() => {
+      this.waiting = false;
+      if (this.stopped) return;
+      this.abortController = new AbortController();
+      this.start().catch((err) => {
+        log.error({ err, accountId: this.accountId }, "Resuming an unlocked account failed");
+      });
+    });
   }
 
   async stop(): Promise<void> {
@@ -314,6 +375,7 @@ export class AccountSync {
     }
 
     this.capabilities = null;
+    this.vault.release(this.accountId);
 
     // Only transition to disabled if we were explicitly stopped
     if (this.state !== "error") {
@@ -372,7 +434,7 @@ export class AccountSync {
       const inbound = new InboundSync(
         this.imapClient,
         this.db,
-        this.accountId,
+        this.seal,
         this.capabilities,
         this.config.MAX_MESSAGE_BYTES,
         this.config.FULL_TIER_MAX_SKIP_SECONDS * 1_000,
@@ -395,6 +457,7 @@ export class AccountSync {
       let totalUpdated = 0;
       let totalDeleted = 0;
       let totalErrors = 0;
+      let lastErrorClass: Failure["errorClass"] = "internal";
       let foldersSynced = 0;
 
       for (const folder of folders) {
@@ -409,16 +472,23 @@ export class AccountSync {
         totalUpdated += result.updatedFlags;
         totalDeleted += result.deletedMessages;
         totalErrors += result.errors.length;
+        lastErrorClass = result.errors.at(-1)?.errorClass ?? lastErrorClass;
         foldersSynced++;
         if (result.connectionLost) {
-          throw new Error(`IMAP connection lost during sync of folder ${folder.imap_name}`);
+          throw new OperationError(
+            `IMAP connection lost during sync of folder ${folder.imap_name}`,
+            "host_unreachable",
+          );
         }
-        await updateSyncState(this.db, this.accountId, {
+        await updateSyncState(this.db, this.seal, {
           foldersSynced,
           foldersTotal: folders.length,
           messagesSynced: BigInt(totalNew),
           errorCount: totalErrors,
-          lastError: totalErrors > 0 ? "Some folders had sync errors" : null,
+          lastError:
+            totalErrors > 0
+              ? { text: "Some folders had sync errors", errorClass: lastErrorClass }
+              : null,
           isIncremental: true,
         });
       }
@@ -436,22 +506,10 @@ export class AccountSync {
       }
     } catch (err) {
       if (err instanceof SyncAbortedError) {
-        log.info({ accountId: this.accountId }, "Periodic sync aborted (shutdown)");
+        log.info({ accountId: this.accountId }, "Periodic sync cut short");
         return;
       }
-
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.error({ err, accountId: this.accountId }, "Periodic sync failed");
-
-      await updateSyncState(this.db, this.accountId, {
-        errorCount: this.retryAttempt + 1,
-        lastError: errMsg,
-      });
-
-      // Transition to error state on runtime failure
-      await this.transitionState("error", errMsg);
-      await this.cleanupForRetry();
-      this.scheduleRetry();
+      await this.fail(err, "Periodic sync failed");
     } finally {
       this.syncing = false;
     }
@@ -469,12 +527,9 @@ export class AccountSync {
     }, this.config.SYNC_INTERVAL_SECONDS * 1_000);
   }
 
-  private async startIdleWatcher(account: AccountRow): Promise<void> {
+  private async startIdleWatcher(imap: ServerLogin): Promise<void> {
     const idleConfig: IdleWatcherConfig = {
-      host: account.imap_host,
-      port: account.imap_port,
-      user: account.imap_user,
-      password: decryptPassword(account.imap_password, this.config.ENCRYPTION_KEY),
+      ...imap,
       tls: { rejectUnauthorized: this.config.IMAP_TLS_REJECT_UNAUTHORIZED },
     };
 
@@ -494,9 +549,9 @@ export class AccountSync {
         try {
           const dbFolder = await this.db
             .selectFrom("folders")
-            .select(["id", "imap_name"])
+            .select("id")
             .where("account_id", "=", this.accountId)
-            .where("imap_name", "=", folder)
+            .where("imap_name_hash", "=", this.seal.hash("folder.imap_name", folder))
             .where("deleted_at", "is", null)
             .executeTakeFirst();
 
@@ -505,16 +560,17 @@ export class AccountSync {
           const inbound = new InboundSync(
             this.imapClient,
             this.db,
-            this.accountId,
+            this.seal,
             this.capabilities,
             this.config.MAX_MESSAGE_BYTES,
             this.config.FULL_TIER_MAX_SKIP_SECONDS * 1_000,
           );
 
-          await inbound.syncFolder(dbFolder.id, dbFolder.imap_name, this.abortController.signal);
+          await inbound.syncFolder(dbFolder.id, folder, this.abortController.signal);
         } catch (err) {
-          if (err instanceof SyncAbortedError) return;
-          log.error({ err, accountId: this.accountId, folder }, "IDLE-triggered sync failed");
+          // A lost connection is the periodic sync's to notice, missing keys lock()'s.
+          if (err instanceof SyncAbortedError || err instanceof LockedError) return;
+          log.error({ err, accountId: this.accountId }, "IDLE-triggered sync failed");
         }
       },
       this.config.IDLE_RESTART_SECONDS * 1_000,
@@ -541,7 +597,11 @@ export class AccountSync {
           .set({ idle_requested: true })
           .where("account_id", "=", this.accountId)
           .where("idle_status", "is", null)
-          .where("imap_name", "in", defaults)
+          .where(
+            "imap_name_hash",
+            "in",
+            defaults.map((name) => this.seal.hash("folder.imap_name", name)),
+          )
           .execute(),
       );
     }
@@ -555,7 +615,9 @@ export class AccountSync {
       .execute();
 
     const remoteNames = new Set(remoteFolders.map((f) => f.imapName));
-    return requested.map((r) => r.imap_name).filter((name) => remoteNames.has(name));
+    return requested
+      .map((r) => this.seal.openText("folder.imap_name", r.imap_name))
+      .filter((name) => remoteNames.has(name));
   }
 
   /**
@@ -582,7 +644,9 @@ export class AccountSync {
       } else if (!supported) {
         status = "unsupported";
       } else {
-        status = watching.has(folder.imap_name) ? "watching" : "failed";
+        status = watching.has(this.seal.openText("folder.imap_name", folder.imap_name))
+          ? "watching"
+          : "failed";
       }
       if (folder.idle_status === status) continue;
 
@@ -613,7 +677,7 @@ export class AccountSync {
       .selectFrom("folders")
       .select("id")
       .where("account_id", "=", this.accountId)
-      .where("imap_name", "=", folderImapName)
+      .where("imap_name_hash", "=", this.seal.hash("folder.imap_name", folderImapName))
       .executeTakeFirst();
     if (!folder) return;
 
@@ -634,8 +698,9 @@ export class AccountSync {
           account_id: this.accountId,
           action: "idle",
           folder_id: folder.id,
-          error,
-          detail: { folder: folderImapName },
+          error: this.seal.sealText("sync_notification.error", error),
+          error_class: "host_unreachable",
+          detail: this.seal.sealJson("sync_notification.detail", { folder: folderImapName }),
         })
         .execute(),
     );
@@ -693,7 +758,11 @@ export class AccountSync {
     this.capabilities = null;
   }
 
-  private async transitionState(newState: AccountState, errorMsg?: string): Promise<void> {
+  private async transitionState(newState: AccountState, failure?: Failure): Promise<void> {
+    const errorColumns = {
+      state_error: this.seal.sealText("account.state_error", failure?.text),
+      state_error_class: failure?.errorClass ?? null,
+    };
     const oldState = this.state;
     this.state = newState;
 
@@ -706,10 +775,7 @@ export class AccountSync {
       await withSyncWriter(this.db, (trx) =>
         trx
           .updateTable("accounts")
-          .set({
-            state: newState,
-            state_error: newState === "error" ? (errorMsg ?? null) : null,
-          })
+          .set({ state: newState, ...errorColumns })
           .where("id", "=", this.accountId)
           .execute(),
       );
@@ -718,25 +784,19 @@ export class AccountSync {
     }
   }
 
-  private async getAccountRow(): Promise<AccountRow | null> {
-    const row = await this.db
-      .selectFrom("accounts")
-      .select(["id", "imap_host", "imap_port", "imap_user", "imap_password", "is_active"])
-      .where("id", "=", this.accountId)
-      .executeTakeFirst();
-
-    return row ?? null;
-  }
-
   private async getDbFolders(): Promise<
     { id: string; imap_name: string; initial_sync_done: boolean }[]
   > {
-    return this.db
+    const rows = await this.db
       .selectFrom("folders")
       .select(["id", "imap_name", "initial_sync_done"])
       .where("account_id", "=", this.accountId)
       .where("deleted_at", "is", null)
       .execute();
+    return rows.map((row) => ({
+      ...row,
+      imap_name: this.seal.openText("folder.imap_name", row.imap_name),
+    }));
   }
 
   /**
@@ -757,9 +817,9 @@ export class AccountSync {
 
     const remoteFolders = await discoverFolders(
       this.imapClient.client,
-      new Set(resolved.map((r) => r.imap_name)),
+      new Set(resolved.map((r) => this.seal.openText("folder.imap_name", r.imap_name))),
     );
-    await syncFoldersToPg(this.db, this.accountId, remoteFolders, this.capabilities);
+    await syncFoldersToPg(this.db, this.seal, remoteFolders, this.capabilities);
     return remoteFolders;
   }
 }

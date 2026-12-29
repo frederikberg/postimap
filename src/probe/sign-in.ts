@@ -3,112 +3,19 @@ import { createTransport } from "nodemailer";
 import { DavClient, extractHref } from "../dav/client.js";
 import { imapFlowOptions } from "../imap/pool.js";
 import { smtpTransportOptions } from "../smtp.js";
+import { errorClassOf, type Failure, type LibraryError } from "../util/failure.js";
 
-/**
- * What one half of a sign-in probe came to. The consumer contract lists the meaning of
- * each; `*_error` carries the server's own words where there were any.
- */
-export type ProbeResult =
-  | "signed_in"
-  | "auth_failed"
-  | "unreachable"
-  | "tls_failed"
-  | "timeout"
-  | "mailbox_unavailable"
-  | "not_found"
-  | "failed";
-
-export interface ProbeOutcome {
-  result: ProbeResult;
-  error: string | null;
-}
+/** What one half of a sign-in probe came to: null when it signed in. */
+export type ProbeOutcome = Failure | null;
 
 /** A server's reply is kept whole up to this length; anything past it is never useful. */
 const MAX_ERROR_LENGTH = 2_000;
-
-/** The name or the route to the host failed: nothing answered at that address. */
-const UNREACHABLE_CODES = new Set([
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "EAI_FAIL",
-  "EAI_NONAME",
-  "EDNS",
-  "ECONNREFUSED",
-  "EHOSTUNREACH",
-  "EHOSTDOWN",
-  "ENETUNREACH",
-  "ENETDOWN",
-  "CONNECT_TIMEOUT",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
-
-/** Connected, then nothing arrived in time: typically a port that expects TLS reached without it. */
-const TIMEOUT_CODES = new Set(["GREETING_TIMEOUT", "UPGRADE_TIMEOUT", "ETIMEOUT", "ETIMEDOUT"]);
-
-const TLS_CODES = new Set([
-  "ETLS",
-  "EPROTO",
-  "DEPTH_ZERO_SELF_SIGNED_CERT",
-  "SELF_SIGNED_CERT_IN_CHAIN",
-  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-  "UNABLE_TO_GET_ISSUER_CERT",
-  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
-]);
-
-interface LibraryError {
-  code?: string;
-  /** nodemailer keeps the system error's code here and puts its own category in `code`. */
-  originalCode?: string;
-  /** undici's fetch wraps the socket error. */
-  cause?: { code?: string };
-  message?: string;
-  name?: string;
-  /** imapflow: the server's tagged NO/BAD text. */
-  responseText?: string;
-  authenticationFailed?: boolean;
-  /** nodemailer: the server's SMTP reply. */
-  response?: string;
-  responseCode?: number;
-}
-
-function codesOf(err: LibraryError): string[] {
-  return [err.originalCode, err.code, err.cause?.code].filter(
-    (c): c is string => typeof c === "string",
-  );
-}
-
-function isTlsCode(code: string): boolean {
-  return (
-    TLS_CODES.has(code) ||
-    code.startsWith("CERT_") ||
-    code.startsWith("ERR_TLS_") ||
-    code.startsWith("ERR_SSL_")
-  );
-}
-
-/**
- * Sort a failure into a result by what the network or the server said, before any reply
- * text is considered: a refused AUTH and a refused connection need different advice.
- */
-function classifyTransportError(err: LibraryError): ProbeResult | null {
-  const codes = codesOf(err);
-  if (codes.some(isTlsCode)) return "tls_failed";
-  // nodemailer reports a connect that never completed and a greeting that never came
-  // under the same code; only the first means nothing is listening.
-  if (codes.includes("ETIMEDOUT") && /connection timeout/i.test(err.message ?? "")) {
-    return "unreachable";
-  }
-  if (codes.some((c) => UNREACHABLE_CODES.has(c))) return "unreachable";
-  if (codes.some((c) => TIMEOUT_CODES.has(c)) || err.name === "TimeoutError") return "timeout";
-  return null;
-}
 
 /**
  * The text stored with a result. The password is replaced wherever it appears, in case a
  * server or library ever echoes it -- nothing observed does, and this keeps it that way.
  */
-function errorText(text: string | undefined | null, password: string): string | null {
-  if (!text) return null;
+function errorText(text: string, password: string): string {
   const scrubbed = password ? text.split(password).join("***") : text;
   return scrubbed.slice(0, MAX_ERROR_LENGTH);
 }
@@ -116,6 +23,11 @@ function errorText(text: string | undefined | null, password: string): string | 
 function fallbackText(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+/** A half that threw, with the server's own words where there were any. */
+function refused(err: unknown, said: string | undefined, password: string): Failure {
+  return { text: errorText(said ?? fallbackText(err), password), errorClass: errorClassOf(err) };
 }
 
 /**
@@ -188,33 +100,18 @@ export async function probeImap(p: ImapProbe): Promise<ProbeOutcome> {
     await withDeadline(flow.connect(), p.timeoutMs, close);
   } catch (err) {
     close();
-    const e = err as LibraryError;
-    if (e.authenticationFailed) {
-      return {
-        result: "auth_failed",
-        error: errorText(e.responseText ?? fallbackText(err), p.password),
-      };
-    }
-    return {
-      result: classifyTransportError(e) ?? "failed",
-      error: errorText(e.responseText ?? fallbackText(err), p.password),
-    };
+    return refused(err, (err as LibraryError).responseText, p.password);
   }
 
   try {
     await withDeadline(flow.mailboxOpen("INBOX", { readOnly: true }), p.timeoutMs, close);
   } catch (err) {
-    const e = err as LibraryError;
-    const transport = classifyTransportError(e);
     close();
-    return {
-      result: transport ?? "mailbox_unavailable",
-      error: errorText(e.responseText ?? fallbackText(err), p.password),
-    };
+    return refused(err, (err as LibraryError).responseText, p.password);
   }
 
   await withDeadline(flow.logout(), p.timeoutMs, close).catch(close);
-  return { result: "signed_in", error: null };
+  return null;
 }
 
 export interface SmtpProbe {
@@ -242,22 +139,9 @@ export async function probeSmtp(p: SmtpProbe): Promise<ProbeOutcome> {
   });
   try {
     await withDeadline(transporter.verify(), p.timeoutMs, () => transporter.close());
-    return { result: "signed_in", error: null };
+    return null;
   } catch (err) {
-    const e = err as LibraryError;
-    // A 4xx reply to AUTH is the server failing for now (a temporary error), not a verdict
-    // on the credentials.
-    const temporary = e.responseCode !== undefined && e.responseCode >= 400 && e.responseCode < 500;
-    if (e.code === "EAUTH" && !temporary) {
-      return {
-        result: "auth_failed",
-        error: errorText(e.response ?? fallbackText(err), p.password),
-      };
-    }
-    return {
-      result: classifyTransportError(e) ?? "failed",
-      error: errorText(e.response ?? fallbackText(err), p.password),
-    };
+    return refused(err, (err as LibraryError).response, p.password);
   } finally {
     transporter.close();
   }
@@ -280,10 +164,10 @@ export async function probeDav(p: DavProbe): Promise<ProbeOutcome> {
   try {
     url = new URL(p.url);
   } catch {
-    return { result: "not_found", error: "Not a valid URL" };
+    return { text: "Not a valid URL", errorClass: "not_found" };
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    return { result: "not_found", error: "Not an http or https URL" };
+    return { text: "Not an http or https URL", errorClass: "not_found" };
   }
 
   const client = new DavClient({
@@ -299,27 +183,19 @@ export async function probeDav(p: DavProbe): Promise<ProbeOutcome> {
     const status = first?.status ?? 0;
     const statusLine = `${status} ${first?.statusText ?? ""}`.trim();
     if (status === 401 || status === 403) {
-      return { result: "auth_failed", error: errorText(statusLine, p.password) };
+      return { text: statusLine, errorClass: "sign_in_refused" };
     }
     const principal = extractHref(first?.props, "currentUserPrincipal");
     if (!first?.ok || !principal) {
       return {
-        result: "not_found",
-        error: errorText(
-          first?.ok ? "The server named no principal for this user" : statusLine,
-          p.password,
-        ),
+        text: first?.ok ? "The server named no principal for this user" : statusLine,
+        errorClass: "not_found",
       };
     }
-    return { result: "signed_in", error: null };
+    return null;
   } catch (err) {
-    const e = err as LibraryError;
-    return {
-      result: classifyTransportError(e) ?? "failed",
-      error: errorText(
-        e.cause ? `${fallbackText(err)}: ${fallbackText(e.cause)}` : fallbackText(err),
-        p.password,
-      ),
-    };
+    const { cause } = err as LibraryError;
+    const text = cause ? `${fallbackText(err)}: ${fallbackText(cause)}` : undefined;
+    return refused(err, text, p.password);
   }
 }

@@ -2,6 +2,7 @@ import type { Kysely } from "kysely";
 import { sql } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
+import type { AccountSeal } from "../keys/account-seal.js";
 import { createLogger } from "../util/logger.js";
 
 const log = createLogger("queue-resolution");
@@ -133,22 +134,34 @@ function describeMissing(checks: [boolean, string][]): string | null {
  * Entries moving a message *into* the renumbered folder are left alone: their source UID
  * lives in another folder and is unaffected.
  *
- * Dead-lettering rather than deleting is deliberate -- it is the terminal state that
- * fires `sync_error` on `postimap_events`, so the consumer learns its write never landed
- * instead of the operation disappearing silently.
+ * Dead-lettering rather than deleting is deliberate, and each entry gets its
+ * `sync_notifications` row: that is how the consumer learns its write never landed instead
+ * of the operation disappearing silently.
+ *
+ * A message on its way out of the folder has its row in the destination already, waiting for
+ * a UID. The server still holds it here and it is about to be mirrored here again, so that
+ * row goes, and its fingerprint joins the ones that tell old mail from new.
  */
 export async function invalidateFolderQueue(
   db: Kysely<Database>,
+  seal: AccountSeal,
   folderId: string,
 ): Promise<number> {
-  const error = "Folder UIDVALIDITY changed; captured imap_uid no longer identifies a message";
+  const text =
+    "The server renumbered the folder; the change can no longer be applied to its message";
+  const error = seal.sealText("sync_queue.error", text);
+  const notice = {
+    error: seal.sealText("sync_notification.error", text),
+    detail: seal.sealJson("sync_notification.detail", {}),
+  };
 
-  const result = await withSyncWriter(db, (trx) =>
-    sql<{ id: string }>`
+  const count = await withSyncWriter(db, async (trx) => {
+    const dead = await sql<{ action: string; message_id: string }>`
       UPDATE sync_queue sq
       SET status = 'dead',
           attempts = sq.attempts + 1,
           error = ${error},
+          error_class = 'conflict',
           processed_at = now()
       FROM messages m
       WHERE sq.message_id = m.id
@@ -158,11 +171,45 @@ export async function invalidateFolderQueue(
               WHEN 'delete' THEN COALESCE(sq.payload->>'folder_id', m.folder_id::text) = ${folderId}
               ELSE COALESCE(sq.folder_id::text, m.folder_id::text) = ${folderId}
             END
-      RETURNING sq.id
-    `.execute(trx),
-  );
+      RETURNING sq.action, sq.message_id
+    `.execute(trx);
+    if (dead.rows.length === 0) return 0;
 
-  const count = result.rows.length;
+    const moving = dead.rows.filter((row) => row.action === "move").map((row) => row.message_id);
+    if (moving.length > 0) {
+      const gone = await trx
+        .updateTable("messages")
+        .set({ expunged_at: new Date() })
+        .where("id", "in", moving)
+        .where("folder_id", "!=", folderId)
+        .where("imap_uid", "is", null)
+        .where("expunged_at", "is", null)
+        .returning("msg_key")
+        .execute();
+      for (const { msg_key } of gone) {
+        await trx
+          .insertInto("folder_replays")
+          .values({ folder_id: folderId, msg_key })
+          .onConflict((oc) => oc.doNothing())
+          .execute();
+      }
+    }
+    await trx
+      .insertInto("sync_notifications")
+      .values(
+        dead.rows.map((row) => ({
+          account_id: seal.accountId,
+          action: row.action,
+          message_id: row.message_id,
+          folder_id: folderId,
+          error_class: "conflict" as const,
+          ...notice,
+        })),
+      )
+      .execute();
+    return dead.rows.length;
+  });
+
   if (count > 0) {
     log.warn({ folderId, count }, "Dead-lettered queued operations on a renumbered folder");
   }
