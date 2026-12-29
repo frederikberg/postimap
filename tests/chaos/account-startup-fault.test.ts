@@ -17,6 +17,7 @@ import {
   dropTestSchema,
   env,
   getDatabaseUrl,
+  openVault,
 } from "../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../setup/mailserver-admin.js";
 import { insertAccount, openRows } from "../setup/sealed-fixtures.js";
@@ -105,6 +106,7 @@ describe("Chaos: account startup fault injection", () => {
         smtp: null,
       },
     });
+    const vault = await openVault(db, accountId);
 
     // Cuts every downstream byte shortly after the proxy accepts the connection --
     // long enough for connect()+login to usually finish, short enough to kill the
@@ -173,6 +175,7 @@ describe("Chaos: account startup fault injection", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
       await accountSync.stop();
+      await vault.stop();
       await admin.deleteAccount(testEmail);
     }
   }, 60_000);
