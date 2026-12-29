@@ -63,7 +63,7 @@ beforeAll(async () => {
         host: env.IMAP_HOST,
         port: env.IMAP_PORT,
         user: testEmail,
-        password: Buffer.from(testPassword),
+        password: testPassword,
       },
       smtp: null,
     },

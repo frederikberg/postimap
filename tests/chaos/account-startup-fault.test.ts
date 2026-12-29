@@ -91,8 +91,6 @@ describe("Chaos: account startup fault injection", () => {
     await admin.createAccount(testEmail);
 
     const accountId = randomUUID();
-    // Format-versioned credential (see docs/consumer-contract.md): 0x00 prefix = plaintext.
-    const formattedPassword = Buffer.concat([Buffer.from([0x00]), Buffer.from(env.MAIL_PASSWORD)]);
     await insertAccount(pgSql, {
       id: accountId,
       is_active: true,
@@ -102,7 +100,7 @@ describe("Chaos: account startup fault injection", () => {
           host: env.TOXIPROXY_HOST,
           port: PROXY_HOST_PORT,
           user: testEmail,
-          password: formattedPassword,
+          password: env.MAIL_PASSWORD,
         },
         smtp: null,
       },
@@ -132,6 +130,7 @@ describe("Chaos: account startup fault injection", () => {
         SYNC_INTERVAL_SECONDS: 300,
         IDLE_RESTART_SECONDS: 300,
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
+        FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: ["INBOX"],
       },
       vault,

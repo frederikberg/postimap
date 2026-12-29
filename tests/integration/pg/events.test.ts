@@ -289,7 +289,7 @@ describe("postimap_events: accounts", () => {
 describe("postimap_events: outbox", () => {
   test("INSERT fires an outbox event", async () => {
     const outboxId = randomUUID();
-    await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "send", to_addrs: '["to@test.local"]', subject: "Hi" }))}`;
+    await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "send", to_addrs: ["to@test.local"], subject: "Hi" }))}`;
 
     await waitFor(() => eventsOfType("outbox").length > 0);
     const event = eventsOfType("outbox")[0];
@@ -339,7 +339,7 @@ describe("postimap_events: a write given up on", () => {
     return row.id;
   }
 
-  async function insertMessage(): Promise<string> {
+  async function _insertMessage(): Promise<string> {
     const messageId = randomUUID();
     await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1" }))}`;
     return messageId;

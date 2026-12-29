@@ -20,7 +20,7 @@ import {
 } from "../../setup/dav-e2e-helpers.js";
 import { sampleEvent } from "../../setup/dav-helpers.js";
 import { env, getRadicaleUrl } from "../../setup/env.js";
-import { sealRow } from "../../setup/sealed-fixtures.js";
+import { objectContent, openRows, sealRow } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: DavE2EContext;
@@ -62,9 +62,11 @@ async function discoverAndReconcile(): Promise<{
     trx
       .updateTable("dav_accounts")
       .set({
-        principal_url: homes.principalUrl,
-        calendar_home_url: homes.calendarHomeUrl,
-        addressbook_home_url: homes.addressbookHomeUrl,
+        discovered: ctx.seal.sealJson("dav_account.discovered", {
+          principal_url: homes.principalUrl,
+          calendar_home_url: homes.calendarHomeUrl,
+          addressbook_home_url: homes.addressbookHomeUrl,
+        }),
       })
       .where("id", "=", ctx.davAccountId)
       .execute(),
@@ -84,21 +86,23 @@ async function createCalendar(slug: string): Promise<{ id: string; href: string 
   >`INSERT INTO dav_collections ${ctx.pgSql(sealRow("dav_collections", { account_id: ctx.davAccountId, kind: "calendar", slug, display_name: slug }))} RETURNING id`;
   await makeOutbound().drain(ctx.davAccountId);
   await discoverAndReconcile();
-  const updated = await ctx.db
-    .selectFrom("dav_collections")
-    .select(["id", "href"])
-    .where("id", "=", row.id)
-    .executeTakeFirstOrThrow();
+  const updated = (
+    await openRows(
+      "dav_collections",
+      ctx.db.selectFrom("dav_collections").selectAll().where("id", "=", row.id).execute(),
+    )
+  )[0];
   if (!updated.href) throw new Error(`mkcol for ${slug} did not produce an href`);
   return { id: updated.id, href: updated.href };
 }
 
 async function collectionRow(id: string): Promise<CollectionRow> {
-  const row = await ctx.db
-    .selectFrom("dav_collections")
-    .select(["id", "account_id", "href", "kind", "sync_tier"])
-    .where("id", "=", id)
-    .executeTakeFirstOrThrow();
+  const row = (
+    await openRows(
+      "dav_collections",
+      ctx.db.selectFrom("dav_collections").selectAll().where("id", "=", id).execute(),
+    )
+  )[0];
   return row;
 }
 
@@ -126,11 +130,12 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
 
     await makeOutbound().drain(ctx.davAccountId);
 
-    const updated = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["href", "sync_tier"])
-      .where("id", "=", collectionId)
-      .executeTakeFirstOrThrow();
+    const updated = (
+      await openRows(
+        "dav_collections",
+        ctx.db.selectFrom("dav_collections").selectAll().where("id", "=", collectionId).execute(),
+      )
+    )[0];
     expect(updated.href).toBeTruthy();
     expect(updated.href).toContain("work");
 
@@ -145,12 +150,17 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   });
 
   test("creating a dav_objects row enqueues put, and the event lands on the server", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("kind", "=", "calendar")
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("kind", "=", "calendar")
+          .execute(),
+      )
+    )[0];
 
     const uid = `e2e-evt-${randomUUID()}`;
     const [obj] = await ctx.pgSql<
@@ -159,11 +169,12 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
 
     await makeOutbound().drain(ctx.davAccountId);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href", "etag", "uid", "summary"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(row.href).toBeTruthy();
     expect(row.etag).toBeTruthy();
     expect(row.uid).toBe(uid);
@@ -174,23 +185,29 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   });
 
   test("editing a dav_objects row enqueues an update put, and the server's etag changes", async () => {
-    const obj = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["id", "href", "etag", "uid", "collection_id"])
-      .where("account_id", "=", ctx.davAccountId)
-      .executeTakeFirstOrThrow();
+    const obj = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .execute(),
+      )
+    )[0];
     const originalEtag = obj.etag;
 
     await ctx.pgSql`
-      UPDATE dav_objects SET data = ${sampleEvent(obj.uid as string, "Second Version")} WHERE id = ${obj.id}
+      UPDATE dav_objects SET ${ctx.pgSql(objectContent(ctx.davAccountId, sampleEvent(obj.uid as string, "Second Version")))} WHERE id = ${obj.id}
     `;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const updated = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["etag", "summary"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const updated = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(updated.summary).toBe("Second Version");
     expect(updated.etag).not.toBe(originalEtag);
   });
@@ -198,12 +215,17 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   test("moving a dav_objects row to another collection enqueues move, nulls the etag until it lands, and the server reflects it", async () => {
     const newCollection = await createCalendar("personal");
 
-    const obj = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["id", "href", "collection_id"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("collection_id", "!=", newCollection.id)
-      .executeTakeFirstOrThrow();
+    const obj = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("collection_id", "!=", newCollection.id)
+          .execute(),
+      )
+    )[0];
     const oldHref = obj.href as string;
     const oldCollectionId = obj.collection_id;
 
@@ -217,11 +239,12 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
 
     await makeOutbound().drain(ctx.davAccountId);
 
-    const moved = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href", "collection_id", "etag"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const moved = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(moved.collection_id).toBe(newCollection.id);
     expect(moved.href).not.toBe(oldHref);
     expect(moved.etag).toBeTruthy();
@@ -229,27 +252,42 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
     const newEtags = await client.listEtags(newCollection.href);
     expect(newEtags.has(moved.href as string)).toBe(true);
 
-    const oldCollectionRow = await ctx.db
-      .selectFrom("dav_collections")
-      .select("href")
-      .where("id", "=", oldCollectionId)
-      .executeTakeFirstOrThrow();
+    const oldCollectionRow = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("id", "=", oldCollectionId)
+          .execute(),
+      )
+    )[0];
     const oldEtags = await client.listEtags(oldCollectionRow.href as string);
     expect(oldEtags.has(oldHref)).toBe(false);
   });
 
   test("deleting a dav_objects row enqueues delete, and it is gone from the server", async () => {
-    const obj = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["id", "href", "collection_id"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("deleted_at", "is", null)
-      .executeTakeFirstOrThrow();
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select("href")
-      .where("id", "=", obj.collection_id)
-      .executeTakeFirstOrThrow();
+    const obj = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("deleted_at", "is", null)
+          .execute(),
+      )
+    )[0];
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("id", "=", obj.collection_id)
+          .execute(),
+      )
+    )[0];
 
     await ctx.pgSql`UPDATE dav_objects SET deleted_at = now() WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
@@ -259,24 +297,30 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   });
 
   test("a PUT with a stale etag is refused with 412, reverted to the server's copy, and notified", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("kind", "=", "calendar")
-      .where("deleted_at", "is", null)
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("kind", "=", "calendar")
+          .where("deleted_at", "is", null)
+          .execute(),
+      )
+    )[0];
 
     const uid = `e2e-conflict-${randomUUID()}`;
     const [obj] = await ctx.pgSql<
       { id: string }[]
     >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "Local Version") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
-    const created = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const created = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
 
     // Someone else changes the object on the server directly, without going through PG.
     await client.put(
@@ -287,46 +331,58 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
     );
 
     // The consumer edits the row it still holds, unaware the server has moved on.
-    await ctx.pgSql`UPDATE dav_objects SET data = ${sampleEvent(uid, "Conflicting Local Edit")} WHERE id = ${obj.id}`;
+    await ctx.pgSql`UPDATE dav_objects SET ${ctx.pgSql(objectContent(ctx.davAccountId, sampleEvent(uid, "Conflicting Local Edit")))} WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const after = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["data", "summary"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const after = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(after.summary).toBe("Server Version");
     expect(after.data).toContain("Server Version");
 
-    const notification = await ctx.db
-      .selectFrom("dav_notifications")
-      .select(["error", "reverted_at"])
-      .where("object_id", "=", obj.id)
-      .orderBy("created_at", "desc")
-      .executeTakeFirst();
+    const notification = (
+      await openRows(
+        "dav_notifications",
+        ctx.db
+          .selectFrom("dav_notifications")
+          .selectAll()
+          .where("object_id", "=", obj.id)
+          .orderBy("created_at", "desc")
+          .execute(),
+      )
+    )[0];
     expect(notification).toBeDefined();
     expect(notification?.reverted_at).not.toBeNull();
   });
 
   test("a DELETE against an object the server changed first is refused, un-tombstoned with the server's copy, and notified", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("kind", "=", "calendar")
-      .where("deleted_at", "is", null)
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("kind", "=", "calendar")
+          .where("deleted_at", "is", null)
+          .execute(),
+      )
+    )[0];
 
     const uid = `e2e-del-conflict-${randomUUID()}`;
     const [obj] = await ctx.pgSql<
       { id: string }[]
     >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "Before") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
-    const created = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const created = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
 
     await client.put(
       created.href as string,
@@ -337,11 +393,12 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
     await ctx.pgSql`UPDATE dav_objects SET deleted_at = now() WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const after = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["deleted_at", "summary"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const after = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(after.deleted_at).toBeNull();
     expect(after.summary).toBe("Edited On Server");
     expect(await client.getEtag(created.href as string)).not.toBeNull();
@@ -383,20 +440,22 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
     await ctx.pgSql`UPDATE dav_collections SET display_name = 'Consumer Name' WHERE id = ${collection.id}`;
     // A cycle runs before the queue drains; the server still says 'rename-race'.
     await discoverAndReconcile();
-    const mid = await ctx.db
-      .selectFrom("dav_collections")
-      .select("display_name")
-      .where("id", "=", collection.id)
-      .executeTakeFirstOrThrow();
+    const mid = (
+      await openRows(
+        "dav_collections",
+        ctx.db.selectFrom("dav_collections").selectAll().where("id", "=", collection.id).execute(),
+      )
+    )[0];
     expect(mid.display_name).toBe("Consumer Name");
 
     await makeOutbound().drain(ctx.davAccountId);
     await discoverAndReconcile();
-    const after = await ctx.db
-      .selectFrom("dav_collections")
-      .select("display_name")
-      .where("id", "=", collection.id)
-      .executeTakeFirstOrThrow();
+    const after = (
+      await openRows(
+        "dav_collections",
+        ctx.db.selectFrom("dav_collections").selectAll().where("id", "=", collection.id).execute(),
+      )
+    )[0];
     expect(after.display_name).toBe("Consumer Name");
   });
 
@@ -441,11 +500,12 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${dest.id} WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href", "etag", "collection_id", "deleted_at"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(row.collection_id).toBe(dest.id);
     expect(row.deleted_at).toBeNull();
     expect(row.etag).toBeTruthy();
@@ -477,11 +537,12 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${c.id} WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href", "collection_id", "deleted_at"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(row.collection_id).toBe(c.id);
     expect(row.deleted_at).toBeNull();
     expect((await client.listEtags(c.href)).has(row.href as string)).toBe(true);
@@ -500,15 +561,16 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
     >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: source.id, data: sampleEvent(uid, "Original") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    await ctx.pgSql`UPDATE dav_objects SET data = ${sampleEvent(uid, "Edited")} WHERE id = ${obj.id}`;
+    await ctx.pgSql`UPDATE dav_objects SET ${ctx.pgSql(objectContent(ctx.davAccountId, sampleEvent(uid, "Edited")))} WHERE id = ${obj.id}`;
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${dest.id} WHERE id = ${obj.id}`;
     await makeOutbound().drain(ctx.davAccountId);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["href", "summary"])
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     const [onServer] = await client.multiget(dest.href, [row.href as string], "calendar");
     expect(onServer?.data).toContain("SUMMARY:Edited");
     expect(row.summary).toBe("Edited");
@@ -518,13 +580,17 @@ describe("E2E: DAV outbound -- more than one operation queued per object", () =>
 describe("E2E: DAV account sync -- inbound", () => {
   test("an object created directly on the server is picked up by an incremental sync", async () => {
     await discoverAndReconcile();
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href", "sync_tier"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("slug", "=", "work")
-      .where("deleted_at", "is", null)
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("deleted_at", "is", null)
+          .execute(),
+      )
+    ).filter((row) => row.slug === "work")[0];
     expect(collection.sync_tier).toBe("sync");
 
     const uid = `e2e-inbound-${randomUUID()}`;
@@ -546,23 +612,32 @@ describe("E2E: DAV account sync -- inbound", () => {
     );
     expect(result.upserted).toBeGreaterThanOrEqual(1);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["uid", "summary", "href"])
-      .where("collection_id", "=", collection.id)
-      .where("uid", "=", uid)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("collection_id", "=", collection.id)
+          .where("uid_hash", "=", sealOf(ctx.davAccountId).hash("dav_object.uid", uid))
+          .execute(),
+      )
+    )[0];
     expect(row.summary).toBe("External Event");
     expect(row.href).toBe(href);
   });
 
   test("after a sync the stored token equals the one the home listing reports, so an unchanged collection can be skipped", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href", "sync_token"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("slug", "=", "work")
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .execute(),
+      )
+    ).filter((row) => row.slug === "work")[0];
     expect(collection.sync_token).toBeTruthy();
 
     const homes = await discoverHomes(client);
@@ -576,19 +651,28 @@ describe("E2E: DAV account sync -- inbound", () => {
   });
 
   test("an object deleted directly on the server is tombstoned by the next incremental sync", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href", "sync_tier"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("slug", "=", "work")
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .execute(),
+      )
+    ).filter((row) => row.slug === "work")[0];
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["id", "href"])
-      .where("collection_id", "=", collection.id)
-      .where("deleted_at", "is", null)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("collection_id", "=", collection.id)
+          .where("deleted_at", "is", null)
+          .execute(),
+      )
+    )[0];
 
     await client.delete(row.href as string);
     await syncCollectionIncremental(
@@ -608,12 +692,16 @@ describe("E2E: DAV account sync -- inbound", () => {
   });
 
   test("full reconcile finds the same server truth as an incremental sync via etag diff", async () => {
-    const collection = await ctx.db
-      .selectFrom("dav_collections")
-      .select(["id", "href", "sync_tier"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("slug", "=", "work")
-      .executeTakeFirstOrThrow();
+    const collection = (
+      await openRows(
+        "dav_collections",
+        ctx.db
+          .selectFrom("dav_collections")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .execute(),
+      )
+    ).filter((row) => row.slug === "work")[0];
 
     const uid = `e2e-reconcile-${randomUUID()}`;
     const href = new URL(`${uid}.ics`, collection.href as string).toString();
@@ -630,12 +718,17 @@ describe("E2E: DAV account sync -- inbound", () => {
     );
     expect(result.upserted).toBeGreaterThanOrEqual(1);
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select("summary")
-      .where("collection_id", "=", collection.id)
-      .where("uid", "=", uid)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("collection_id", "=", collection.id)
+          .where("uid_hash", "=", sealOf(ctx.davAccountId).hash("dav_object.uid", uid))
+          .execute(),
+      )
+    )[0];
     expect(row.summary).toBe("Reconciled Event");
   });
 
@@ -657,11 +750,12 @@ describe("E2E: DAV account sync -- inbound", () => {
       { id: string }[]
     >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: source.id, data: sampleEvent(uid, "Guarded") }))} RETURNING id`;
     await makeOutbound().drain(ctx.davAccountId);
-    const before = await ctx.db
-      .selectFrom("dav_objects")
-      .select("href")
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const before = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
 
     // Queued, not drained: the row says dest, the server says source.
     await ctx.pgSql`UPDATE dav_objects SET collection_id = ${dest.id} WHERE id = ${obj.id}`;
@@ -683,7 +777,7 @@ describe("E2E: DAV account sync -- inbound", () => {
     const rows = await ctx.db
       .selectFrom("dav_objects")
       .select(["id", "collection_id", "deleted_at"])
-      .where("uid", "=", uid)
+      .where("uid_hash", "=", sealOf(ctx.davAccountId).hash("dav_object.uid", uid))
       .execute();
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe(obj.id);
@@ -691,11 +785,12 @@ describe("E2E: DAV account sync -- inbound", () => {
     expect(rows[0].deleted_at).toBeNull();
 
     await makeOutbound().drain(ctx.davAccountId);
-    const after = await ctx.db
-      .selectFrom("dav_objects")
-      .select("href")
-      .where("id", "=", obj.id)
-      .executeTakeFirstOrThrow();
+    const after = (
+      await openRows(
+        "dav_objects",
+        ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+      )
+    )[0];
     expect(after.href).not.toBe(before.href);
     expect((await client.listEtags(dest.href)).has(after.href as string)).toBe(true);
   });

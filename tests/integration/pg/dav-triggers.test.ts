@@ -12,7 +12,14 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
-import { insertDavAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
+import {
+  insertDavAccount,
+  objectContent,
+  openPayload,
+  openRows,
+  sealRow,
+  sealRows,
+} from "../../setup/sealed-fixtures.js";
 
 let pgSql: postgres.Sql;
 let db: Kysely<Database>;
@@ -79,10 +86,11 @@ interface QueueRow {
 }
 
 async function queue(): Promise<QueueRow[]> {
-  return pgSql<QueueRow[]>`
+  const rows = await pgSql<QueueRow[]>`
     SELECT action, object_id, collection_id, payload FROM dav_sync_queue
     WHERE account_id = ${accountId} ORDER BY id
   `;
+  return rows.map((row) => ({ ...row, payload: openPayload("dav_sync_queue", accountId, row) }));
 }
 
 /** A mirrored object, as the sync engine would have written it: on the server already. */
@@ -110,8 +118,7 @@ async function mirroredObject(collectionId: string, href: string): Promise<strin
 describe("dav_objects triggers -> dav_sync_queue", () => {
   test("a consumer INSERT enqueues put, and kind is derived from the collection rather than the insert", async () => {
     const [row] = await pgSql<{ id: string; kind: string }[]>`
-      INSERT INTO dav_objects (account_id, collection_id, data)
-      VALUES (${accountId}, ${calendarId}, ${ICS}) RETURNING id, kind
+      INSERT INTO dav_objects ${pgSql(sealRow("dav_objects", { account_id: accountId, collection_id: calendarId, data: ICS }))} RETURNING id, kind
     `;
     expect(row.kind).toBe("calendar");
     const entries = await queue();
@@ -125,7 +132,7 @@ describe("dav_objects triggers -> dav_sync_queue", () => {
 
   test("editing data enqueues put with the row's current href and etag for If-Match", async () => {
     const objectId = await mirroredObject(calendarId, "https://dav.example.org/u/cal/a.ics");
-    await pgSql`UPDATE dav_objects SET data = 'BEGIN:VCALENDAR\r\nX:1\r\nEND:VCALENDAR\r\n' WHERE id = ${objectId}`;
+    await pgSql`UPDATE dav_objects SET ${pgSql(objectContent(accountId, "BEGIN:VCALENDAR\r\nX:1\r\nEND:VCALENDAR\r\n"))} WHERE id = ${objectId}`;
     const entries = await queue();
     expect(entries).toHaveLength(1);
     expect(entries[0].action).toBe("put");
@@ -148,9 +155,10 @@ describe("dav_objects triggers -> dav_sync_queue", () => {
       old_etag: '"e1"',
     });
 
-    const [row] = await pgSql<{ etag: string | null; href: string }[]>`
-      SELECT etag, href FROM dav_objects WHERE id = ${objectId}
-    `;
+    const [row] = await openRows(
+      "dav_objects",
+      pgSql`SELECT * FROM dav_objects WHERE id = ${objectId}`,
+    );
     expect(row.etag).toBeNull();
     expect(row.href).toBe("https://dav.example.org/u/cal/m.ics");
   });
@@ -170,7 +178,11 @@ describe("dav_objects triggers -> dav_sync_queue", () => {
     await withSyncWriter(db, (trx) =>
       trx
         .updateTable("dav_objects")
-        .set({ data: "changed", collection_id: otherCalendarId, deleted_at: new Date() })
+        .set({
+          ...objectContent(accountId, "changed"),
+          collection_id: otherCalendarId,
+          deleted_at: new Date(),
+        })
         .where("id", "=", objectId)
         .execute(),
     );

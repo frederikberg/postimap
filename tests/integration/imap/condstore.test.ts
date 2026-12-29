@@ -166,7 +166,7 @@ describe("QRESYNC", () => {
         if (!msg) throw new Error("expected at least one message in INBOX");
         targetUid = msg.uid;
         const mailbox = qClient.mailbox;
-        if (!mailbox || !mailbox.highestModseq) throw new Error("expected CONDSTORE mailbox state");
+        if (!mailbox?.highestModseq) throw new Error("expected CONDSTORE mailbox state");
         uidValidity = mailbox.uidValidity;
         highestModseq = mailbox.highestModseq;
       } finally {

@@ -15,7 +15,7 @@ import {
   sampleEvent,
 } from "../../setup/dav-helpers.js";
 import { env, getRadicaleUrl } from "../../setup/env.js";
-import { sealRow } from "../../setup/sealed-fixtures.js";
+import { openRows, sealRow } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
@@ -105,18 +105,12 @@ describe("E2E: DAV account lifecycle", () => {
     await accountSync.start();
     expect(accountSync.getState()).toBe("active");
 
-    const account = await ctx.db
-      .selectFrom("dav_accounts")
-      .select([
-        "state",
-        "principal_url",
-        "calendar_home_url",
-        "addressbook_home_url",
-        "last_polled_at",
-        "error_count",
-      ])
-      .where("id", "=", ctx.davAccountId)
-      .executeTakeFirstOrThrow();
+    const account = (
+      await openRows(
+        "dav_accounts",
+        ctx.db.selectFrom("dav_accounts").selectAll().where("id", "=", ctx.davAccountId).execute(),
+      )
+    )[0];
     expect(account.state).toBe("active");
     expect(account.principal_url).toBeTruthy();
     expect(account.calendar_home_url).toBeTruthy();
@@ -124,19 +118,14 @@ describe("E2E: DAV account lifecycle", () => {
     expect(account.last_polled_at).not.toBeNull();
     expect(account.error_count).toBe(0);
 
-    const collections = await ctx.db
-      .selectFrom("dav_collections")
-      .select([
-        "href",
-        "kind",
-        "sync_tier",
-        "initial_sync_done",
-        "backfill_total",
-        "total_count",
-        "sync_token",
-      ])
-      .where("account_id", "=", ctx.davAccountId)
-      .execute();
+    const collections = await openRows(
+      "dav_collections",
+      ctx.db
+        .selectFrom("dav_collections")
+        .selectAll()
+        .where("account_id", "=", ctx.davAccountId)
+        .execute(),
+    );
     const calendar = collections.find((c) => c.href === calendarUrl);
     const addressbook = collections.find((c) => c.href === addressbookUrl);
     expect(calendar).toMatchObject({
@@ -156,12 +145,17 @@ describe("E2E: DAV account lifecycle", () => {
   });
 
   test("the backfill parsed a vCard's FN and emails", async () => {
-    const contact = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["component", "summary", "emails", "uid"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("kind", "=", "addressbook")
-      .executeTakeFirstOrThrow();
+    const contact = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("kind", "=", "addressbook")
+          .execute(),
+      )
+    )[0];
     expect(contact.component).toBe("VCARD");
     expect(contact.summary).toBe("Ada Lovelace");
     expect(contact.emails).toEqual(["ada@example.com"]);
@@ -193,12 +187,17 @@ describe("E2E: DAV account lifecycle", () => {
 
     await accountSync.requestSync();
 
-    const row = await ctx.db
-      .selectFrom("dav_objects")
-      .select(["summary"])
-      .where("account_id", "=", ctx.davAccountId)
-      .where("uid", "=", uid)
-      .executeTakeFirstOrThrow();
+    const row = (
+      await openRows(
+        "dav_objects",
+        ctx.db
+          .selectFrom("dav_objects")
+          .selectAll()
+          .where("account_id", "=", ctx.davAccountId)
+          .where("uid_hash", "=", sealOf(ctx.davAccountId).hash("dav_object.uid", uid))
+          .execute(),
+      )
+    )[0];
     expect(row.summary).toBe("Arrived Later");
 
     await waitFor(() => eventsOf("dav_object").some((e) => e.op === "insert"));
@@ -211,7 +210,7 @@ describe("E2E: DAV account lifecycle", () => {
       .selectFrom("dav_collections")
       .select("id")
       .where("account_id", "=", ctx.davAccountId)
-      .where("href", "=", calendarUrl)
+      .where("href_hash", "=", sealOf(ctx.davAccountId).hash("dav_collection.href", calendarUrl))
       .executeTakeFirstOrThrow();
     const uid = `consumer-${randomUUID()}`;
     const [obj] = await ctx.pgSql<
@@ -219,11 +218,12 @@ describe("E2E: DAV account lifecycle", () => {
     >`INSERT INTO dav_objects ${ctx.pgSql(sealRow("dav_objects", { account_id: ctx.davAccountId, collection_id: collection.id, data: sampleEvent(uid, "From the consumer") }))} RETURNING id`;
 
     const row = await waitFor(async () => {
-      const r = await ctx.db
-        .selectFrom("dav_objects")
-        .select(["href", "etag"])
-        .where("id", "=", obj.id)
-        .executeTakeFirstOrThrow();
+      const r = (
+        await openRows(
+          "dav_objects",
+          ctx.db.selectFrom("dav_objects").selectAll().where("id", "=", obj.id).execute(),
+        )
+      )[0];
       return r.href && r.etag ? r : null;
     });
     expect(await client.getEtag(row.href as string)).toBe(row.etag);

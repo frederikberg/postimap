@@ -12,7 +12,7 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
-import { insertDavAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
+import { insertDavAccount, objectContent, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface DavEvent {
@@ -185,16 +185,16 @@ describe("postimap_events: dav_object", () => {
     expect(event.changed).toEqual(expect.arrayContaining(["collection_id", "etag"]));
   });
 
-  test("an update that is not a move carries old_container_id as null", async () => {
+  test("an update that is not a move names no old_container_id", async () => {
     const objectId = await mirroredObject(calendarId, "https://dav.example.org/u/cal/e.ics");
     await waitFor(() => eventsOfType("dav_object").length > 0);
     events = [];
 
-    await pgSql`UPDATE dav_objects SET data = 'BEGIN:VCALENDAR\r\nX:1\r\nEND:VCALENDAR\r\n' WHERE id = ${objectId}`;
+    await pgSql`UPDATE dav_objects SET ${pgSql(objectContent(accountId, "BEGIN:VCALENDAR\r\nX:1\r\nEND:VCALENDAR\r\n"))} WHERE id = ${objectId}`;
     await waitFor(() => eventsOfType("dav_object").length > 0);
     const event = eventsOfType("dav_object")[0];
     expect(event.changed).toEqual(["data"]);
-    expect(event.old_container_id).toBeNull();
+    expect(event.old_container_id).toBeUndefined();
   });
 
   test("writing only bookkeeping columns fires no event", async () => {

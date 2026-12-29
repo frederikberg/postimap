@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { Database } from "../../../src/db/schema.js";
 import { type SignInProbeConfig, SignInProbeProcessor } from "../../../src/probe/processor.js";
 import { probeImap, probeSmtp } from "../../../src/probe/sign-in.js";
+import { open, type SealKey } from "../../../src/seal/codec.js";
 import { env, getRadicaleUrl } from "../../setup/env.js";
 import {
   connectPg,
@@ -14,6 +15,8 @@ import {
   dropTestSchema,
   getDatabaseUrl,
 } from "../../setup/pg-helpers.js";
+import { sealProbe } from "../../setup/sealed-fixtures.js";
+import { insertKeyHolder, testKeys } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 let admin: postgres.Sql;
@@ -54,10 +57,12 @@ async function withProcessor<T>(
   overrides: Partial<SignInProbeConfig>,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const processor = new SignInProbeProcessor(db, getDatabaseUrl(schema), {
-    ...baseConfig,
-    ...overrides,
-  });
+  const processor = new SignInProbeProcessor(
+    db,
+    getDatabaseUrl(schema),
+    { ...baseConfig, ...overrides },
+    testKeys,
+  );
   await processor.start();
   try {
     return await fn();
@@ -66,30 +71,33 @@ async function withProcessor<T>(
   }
 }
 
-/** Format 0x00, the credential format a consumer always writes. */
-function stored(password: string): Buffer {
-  return Buffer.concat([Buffer.from([0x00]), Buffer.from(password, "utf-8")]);
-}
+const keys = new Map<string, SealKey>();
 
 /** Inserts as the consumer role, which is what wakes the processor. */
-async function requestProbe(fields: Record<string, unknown>): Promise<string> {
+async function requestProbe(request: object): Promise<string> {
+  const { row, key } = sealProbe(await insertKeyHolder(admin), request);
   return admin.begin(async (tx) => {
     await tx`SET LOCAL ROLE postimap_app`;
-    const [row] = await tx`INSERT INTO sign_in_probes ${tx(fields)} RETURNING id`;
-    return row.id as string;
+    const [{ id }] = await tx`INSERT INTO sign_in_probes ${tx(row)} RETURNING id`;
+    keys.set(id, key);
+    return id as string;
   }) as Promise<string>;
 }
 
-type ProbeRow = Record<string, unknown>;
+// biome-ignore lint/suspicious/noExplicitAny: as loose as the driver's own rows
+type ProbeRow = Record<string, any>;
 
+/** The finished row, its errors opened with the probe's own key. */
 async function finished(id: string, timeout = 30_000): Promise<ProbeRow> {
-  return waitFor(
-    async () => {
-      const [row] = await admin`SELECT * FROM sign_in_probes WHERE id = ${id} AND status = 'done'`;
-      return row as ProbeRow | undefined;
-    },
+  const row: ProbeRow = await waitFor(
+    async () => (await admin`SELECT * FROM sign_in_probes WHERE id = ${id} AND status = 'done'`)[0],
     { timeout, interval: 100 },
   );
+  const key = keys.get(id) as SealKey;
+  for (const column of ["imap_error", "smtp_error", "dav_error"]) {
+    if (row[column]) row[column] = open(key, row[column], "probe.error").toString("utf8");
+  }
+  return row;
 }
 
 /** A port on this host that nothing listens on. */
@@ -124,35 +132,25 @@ function mailbox(): string {
 }
 
 describe("sign-in probe against real servers", () => {
-  test("working credentials sign in on every half, and the passwords are gone", async () => {
+  test("working credentials sign in on every half, and the request is gone", async () => {
     const user = mailbox();
     const row = await withProcessor({}, async () => {
       const id = await requestProbe({
-        imap_host: env.IMAP_HOST,
-        imap_port: env.IMAP_PORT,
-        imap_user: user,
-        imap_password: stored(env.MAIL_PASSWORD),
-        smtp_host: env.MAILPIT_HOST,
-        smtp_port: env.MAILPIT_SMTP_PORT,
-        smtp_user: user,
-        smtp_password: stored("any"),
-        dav_url: getRadicaleUrl(),
-        dav_username: env.DAV_USER,
-        dav_password: stored(env.DAV_PASSWORD),
+        imap: { host: env.IMAP_HOST, port: env.IMAP_PORT, user: user, password: env.MAIL_PASSWORD },
+        smtp: { host: env.MAILPIT_HOST, port: env.MAILPIT_SMTP_PORT, user: user, password: "any" },
+        dav: { url: getRadicaleUrl(), username: env.DAV_USER, password: env.DAV_PASSWORD },
       });
       return finished(id);
     });
 
     expect(row).toMatchObject({
-      imap_result: "signed_in",
+      imap_result: "ok",
       imap_error: null,
-      smtp_result: "signed_in",
+      smtp_result: "ok",
       smtp_error: null,
-      dav_result: "signed_in",
+      dav_result: "ok",
       dav_error: null,
-      imap_password: null,
-      smtp_password: null,
-      dav_password: null,
+      request: null,
     });
   });
 
@@ -167,21 +165,15 @@ describe("sign-in probe against real servers", () => {
     try {
       const row = await withProcessor({}, async () => {
         const id = await requestProbe({
-          imap_host: env.IMAP_HOST,
-          imap_port: env.IMAP_PORT,
-          imap_user: user,
-          imap_password: stored(wrong),
-          smtp_host: env.IMAP_HOST,
-          smtp_port: env.SUBMISSION_PORT,
-          smtp_user: user,
-          smtp_password: stored(wrong),
+          imap: { host: env.IMAP_HOST, port: env.IMAP_PORT, user: user, password: wrong },
+          smtp: { host: env.IMAP_HOST, port: env.SUBMISSION_PORT, user: user, password: wrong },
         });
         return finished(id);
       });
 
-      expect(row.imap_result).toBe("auth_failed");
+      expect(row).toMatchObject({ imap_result: "failed", imap_error_class: "sign_in_refused" });
       expect(row.imap_error).toMatch(/authentication failed/i);
-      expect(row.smtp_result).toBe("auth_failed");
+      expect(row).toMatchObject({ smtp_result: "failed", smtp_error_class: "sign_in_refused" });
       expect(row.smtp_error).toMatch(/^535 /);
       expect(row.dav_result).toBeNull();
 
@@ -199,43 +191,29 @@ describe("sign-in probe against real servers", () => {
     }
   });
 
-  test("nothing listening is unreachable, a silent server is a timeout", async () => {
+  test("nothing listening is host_unreachable, a silent server is a timeout", async () => {
     const closed = await closedPort();
     const silent = await silentServer();
     try {
       const [unreachable, quiet] = await withProcessor({ TIMEOUT_SECONDS: 2 }, async () => {
         const a = await requestProbe({
-          imap_host: "127.0.0.1",
-          imap_port: closed,
-          imap_user: "u",
-          imap_password: stored("p"),
-          smtp_host: "127.0.0.1",
-          smtp_port: closed,
-          smtp_user: "u",
-          smtp_password: stored("p"),
-          dav_url: `http://127.0.0.1:${closed}/`,
-          dav_username: "u",
-          dav_password: stored("p"),
+          imap: { host: "127.0.0.1", port: closed, user: "u", password: "p" },
+          smtp: { host: "127.0.0.1", port: closed, user: "u", password: "p" },
+          dav: { url: `http://127.0.0.1:${closed}/`, username: "u", password: "p" },
         });
         const b = await requestProbe({
-          imap_host: "127.0.0.1",
-          imap_port: silent.port,
-          imap_user: "u",
-          imap_password: stored("p"),
-          smtp_host: "127.0.0.1",
-          smtp_port: silent.port,
-          smtp_user: "u",
-          smtp_password: stored("p"),
+          imap: { host: "127.0.0.1", port: silent.port, user: "u", password: "p" },
+          smtp: { host: "127.0.0.1", port: silent.port, user: "u", password: "p" },
         });
         return Promise.all([finished(a), finished(b)]);
       });
 
       expect(unreachable).toMatchObject({
-        imap_result: "unreachable",
-        smtp_result: "unreachable",
-        dav_result: "unreachable",
+        imap_error_class: "host_unreachable",
+        smtp_error_class: "host_unreachable",
+        dav_error_class: "host_unreachable",
       });
-      expect(quiet).toMatchObject({ imap_result: "timeout", smtp_result: "timeout" });
+      expect(quiet).toMatchObject({ imap_error_class: "timeout", smtp_error_class: "timeout" });
     } finally {
       await silent.close();
     }
@@ -244,13 +222,15 @@ describe("sign-in probe against real servers", () => {
   test("an address that answers HTTP but is no DAV server is not_found", async () => {
     const row = await withProcessor({}, async () => {
       const id = await requestProbe({
-        dav_url: `http://${env.MAILPIT_HOST}:${env.MAILPIT_HTTP_PORT}/`,
-        dav_username: "u",
-        dav_password: stored("p"),
+        dav: {
+          url: `http://${env.MAILPIT_HOST}:${env.MAILPIT_HTTP_PORT}/`,
+          username: "u",
+          password: "p",
+        },
       });
       return finished(id);
     });
-    expect(row.dav_result).toBe("not_found");
+    expect(row.dav_error_class).toBe("not_found");
     expect(row.dav_error).toBeTruthy();
   });
 });
@@ -274,7 +254,7 @@ describe("certificate checks follow the account's own settings", () => {
       tlsRejectUnauthorized: true,
       timeoutMs: 10_000,
     });
-    expect(imap.result).toBe("tls_failed");
-    expect(smtp.result).toBe("tls_failed");
+    expect(imap?.errorClass).toBe("tls_failed");
+    expect(smtp?.errorClass).toBe("tls_failed");
   });
 });

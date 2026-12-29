@@ -413,6 +413,14 @@ export class OutboxProcessor {
       account.connection,
     );
 
+    if (entry.kind === "send" && entry.sent_message_id === null) {
+      const refusal = this.refusalBeforeSending(smtp, draft);
+      if (refusal) {
+        await this.markDead(seal, entry, draft, refusal);
+        return;
+      }
+    }
+
     // Resolved before the SMTP step, not after it: once the message leaves over SMTP it
     // cannot be un-sent, so a missing Sent/Drafts folder has to dead-letter the entry
     // before that point rather than after -- the alternative is a mail the recipient has
@@ -458,11 +466,6 @@ export class OutboxProcessor {
 
     let justSent = false;
     if (entry.kind === "send" && !entry.sent_at) {
-      const refusal = this.refusalBeforeSending(smtp, draft);
-      if (refusal) {
-        await this.markDead(seal, entry, draft, refusal);
-        return;
-      }
       const { host, port, user, password } = smtp as NonNullable<typeof smtp>;
       const options = smtpTransportOptions({
         host,

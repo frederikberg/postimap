@@ -18,6 +18,7 @@ import {
   createTestSchema,
   dropTestSchema,
 } from "../../setup/pg-helpers.js";
+import { insertAccount } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
@@ -92,22 +93,9 @@ describe("capability caching", () => {
 
   beforeAll(async () => {
     // Insert a test account into the schema
-    const result = await db
-      .insertInto("accounts")
-      .values({
-        name: `caps-cache-test-${randomUUID().slice(0, 8)}`,
-        imap_host: env.IMAP_HOST,
-        imap_port: env.IMAP_PORT,
-        imap_user: testEmail,
-        imap_password: Buffer.from("encrypted-placeholder"),
-        smtp_host: null,
-        smtp_port: null,
-        smtp_user: null,
-        smtp_password: null,
-      })
-      .returning("id")
-      .executeTakeFirstOrThrow();
-    accountId = result.id;
+    const schemaSql = connectPg(schema);
+    accountId = await insertAccount(schemaSql);
+    await schemaSql.end();
   });
 
   test("caches capabilities to PG and retrieves them", async () => {
