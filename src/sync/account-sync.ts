@@ -29,6 +29,8 @@ export type AccountState = "created" | "syncing" | "active" | "error" | "locked"
 
 const MAX_BACKOFF_MS = 300_000;
 const BASE_BACKOFF_MS = 2_000;
+/** How long an aborted run may take to return before its connection is closed. */
+const RUN_END_MS = 5_000;
 
 /** One server's part of `accounts.connection`. */
 export interface ServerLogin {
@@ -245,7 +247,7 @@ export class AccountSync {
         "Account sync started successfully",
       );
     } catch (err) {
-      if (err instanceof SyncAbortedError) {
+      if (err instanceof SyncAbortedError || signal.aborted) {
         // stop() or lock() is already in progress and owns what happens next -- a cancelled
         // start is not a failure worth an error state or a retry.
         log.info({ accountId: this.accountId }, "Account sync start cut short");
@@ -303,13 +305,36 @@ export class AccountSync {
   private async lock(): Promise<void> {
     if (this.stopped || this.waiting) return;
     this.abortController.abort();
-    if (this.currentRun) await this.currentRun.catch(() => {});
+    await this.endRun();
     if (this.stopped) return;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
     await this.waitForKeys();
+  }
+
+  /**
+   * Wait for the aborted run to observe the signal and return, before anything it uses is
+   * taken away: bounded by the IMAP round trip it is in, not by the size of the folder. One
+   * that waits for a server which has stopped answering is ended with its connection.
+   */
+  private async endRun(): Promise<void> {
+    if (!this.currentRun) return;
+    const ended = this.currentRun.then(
+      () => true,
+      () => true,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), RUN_END_MS);
+    });
+    const inTime = await Promise.race([ended, patience]);
+    clearTimeout(timer);
+    if (inTime) return;
+    log.warn({ accountId: this.accountId }, "The mail server does not answer, closing");
+    await this.imapClient?.disconnect().catch(() => {});
+    await ended;
   }
 
   /** Close everything, say `locked`, and start over once the keys are held. */
@@ -336,14 +361,7 @@ export class AccountSync {
     // fetch everything, and stop() can't return until it does.
     this.abortController.abort();
 
-    // Wait for the aborted run to actually observe the signal and return before tearing
-    // down the IMAP connection below -- disconnecting underneath a run that is still
-    // mid-command would race the socket close against whatever IMAP call is in flight.
-    // Bounded by how long it takes the current single IMAP round-trip to finish, not by
-    // the size of the folder or the number of folders left in the cycle.
-    if (this.currentRun) {
-      await this.currentRun.catch(() => {});
-    }
+    await this.endRun();
 
     // Clear retry timer
     if (this.retryTimer) {
@@ -507,7 +525,7 @@ export class AccountSync {
         );
       }
     } catch (err) {
-      if (err instanceof SyncAbortedError) {
+      if (err instanceof SyncAbortedError || signal.aborted) {
         log.info({ accountId: this.accountId }, "Periodic sync cut short");
         return;
       }
