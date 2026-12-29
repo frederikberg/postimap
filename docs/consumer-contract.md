@@ -1,13 +1,21 @@
 # Consumer contract
 
 PostgreSQL is PostIMAP's only interface. There is no REST API, no SDK, no client library.
-A consumer reads and writes the tables below with plain SQL, and listens for change
-notifications with `LISTEN`/`NOTIFY`. This document is the contract: which tables exist,
-exactly which columns a consumer may write, the shape of every NOTIFY payload, and worked
-examples for the common operations.
+A consumer reads and writes the tables below with plain SQL, reads the journal for what
+changed, and listens for wake-ups with `LISTEN`/`NOTIFY`.
 
-The contract is versioned. See [Versioning](#versioning) for how to check compatibility
-before relying on any of this.
+Everything a person would recognise as theirs (a subject, an address, a folder name, a
+password, an event) is encrypted by PostIMAP or by the consumer before it is written. The
+database holds the shape of a mailbox: ids, folder membership, marks, dates, sizes, queue
+states. This document says which column is which, how a value is encrypted, and what the
+two services may rely on from each other.
+
+- [`classification.json`](classification.json) is the same information for a program:
+  every column with its form, the reason it is readable or the key and domain it is
+  sealed with, and what the consumer role may do with it. A test compares it with the
+  installed schema, and one compares the column tables of this document with it.
+- `tests/fixtures/seal-vectors.json` holds values both services must reproduce
+  ([Test vectors](#test-vectors)).
 
 ## Versioning
 
@@ -15,1352 +23,821 @@ before relying on any of this.
 SELECT contract_version, service_version FROM postimap_info;
 ```
 
-`postimap_info` is a single-row table. `contract_version` is an integer, bumped whenever
-this document's guarantees change in a breaking way; `service_version` mirrors the running
-image's `package.json` version, for diagnostics. A consumer should assert
-`contract_version` at startup and refuse to run against a version it wasn't built for.
+`contract_version` is `2`. A consumer asserts it at startup and refuses to run against
+another one. `service_version` is the running release, for diagnostics.
+
+| column | form | consumer | holds |
+|---|---|---|---|
+| `singleton` | readable | read | Always true; it keeps the table at one row. |
+| `contract_version` | readable | read | Which version of the agreement between the two services this database follows. |
+| `service_version` | readable | read | Which release of the sync service is running. |
+| `updated_at` | readable | read | When the row last changed. |
+
+## Forms of a column
+
+| form | in the database | who can read it |
+|---|---|---|
+| readable | the value | whoever reads the database |
+| sealed | type `sealed`: bytes encrypted with a key of the account | PostIMAP and the consumer, while the account's person is unlocked |
+| hash | type `blind_hash`, 16 bytes | nobody; equal content of one account gives equal hashes |
+| digest | type `digest`, 32 bytes | nobody; equal content of one account gives equal digests |
+| wrapped | `bytea`: a key encrypted with its person's key | the key service, while the person is unlocked |
+
+`sealed`, `blind_hash` and `digest` are domains over `bytea`. `sealed` refuses bytes that
+do not start with the magic of a sealed value, so plain text written into such a column
+fails at once instead of resting there readable. A driver sees `bytea`.
+
+NULL is never sealed: a sealed column without content is NULL, and `IS NULL` is the one
+test the database can make on it. An empty list is NULL as well.
+
+## Sealed values
+
+One value:
+
+```
+magic a5 5e | version 01 | key id (8 bytes) | nonce (12 bytes) | ciphertext | tag (16 bytes)
+```
+
+- **Cipher:** AES-256-GCM. The nonce is random per value.
+- **Key:** `value key = HKDF-SHA256(seal secret, salt none, info "mail-verdict/seal/v1/value", 32 bytes)`.
+  The seal secret is 32 random bytes; the key id is 8 random bytes naming it.
+- **Associated data:** the first 11 bytes (magic, version, key id) followed by the
+  column's *domain* in UTF-8. The domain is the name in the column tables below, such as
+  `message.envelope`. A value copied into a column of another domain does not open. Two
+  columns sharing a domain hold bytes that may be copied between them in SQL.
+- **Plaintext:** one byte saying how the rest is stored, then the content: `00` as it is,
+  `01` compressed with zstd. A writer compresses when that makes the value smaller and
+  may skip it for content that is compressed already; a reader accepts both.
+- **What a value holds:** `text` is UTF-8; `bytes` are the bytes; `json` is any JSON value
+  in UTF-8, read with a JSON parser and never compared as text.
+
+Sealing the same content twice gives different bytes. Whether two values hold the same
+content is answered by a hash or a digest beside them, or by opening both.
+
+**Hashes and digests**
+
+```
+blind key = HKDF-SHA256(lookup secret, salt none, info "mail-verdict/seal/v1/blind", 32 bytes)
+hash      = HMAC-SHA256(blind key, domain || 00 || content)   cut to its first 16 bytes
+digest    = the same, at its full 32 bytes
+```
+
+The lookup secret is a second 32 random bytes of the account. Text is hashed as its exact
+UTF-8, with no trimming and no case folding. A digest stands for the content where being
+the same decides something that cannot be undone, such as removing a message from the mail
+server once its archived copy is verified.
+
+**`msg_key`** is the hash, in the domain `message.msg_key`, of fields joined by the byte
+`1f`:
+
+- with a Message-ID header: the header as stored (angle brackets included), then the
+  envelope's `from` (empty when there is none). The sender is part of it so that a forged
+  mail reusing a known Message-ID is another message.
+- without one: an empty field, `from`, `subject`, the arrival time as
+  `YYYY-MM-DDTHH:MM:SSZ` in UTC, the size in bytes as a decimal number; each empty when
+  unknown.
+
+**`keywords_hashes`** holds one hash per keyword in the domain `message.keyword`, without
+duplicates, sorted by byte value.
+
+### Test vectors
+
+`tests/fixtures/seal-vectors.json` (in the consumer's repository
+`tests/fixtures/seal_vectors.json`, same content) is one JSON object. Byte strings are
+lowercase hex.
+
+| member | holds | an implementation must |
+|---|---|---|
+| `keys` | `key_id`, `seal_secret`, `lookup_secret`, and the derived `value_key`, `blind_key` | derive both keys from the secrets |
+| `values[]` | `domain`, `plaintext`, `sealed`, `stored` (`raw` or `zstd`), `nonce` for the raw ones | open `sealed` to `plaintext`; for an entry with a `nonce`, produce exactly `sealed` when sealing uncompressed with that nonce |
+| `json_values[]` | `domain`, `json`, `sealed` | open `sealed` and parse it to a value equal to `json` |
+| `refused[]` | `domain`, `sealed`, `why` | refuse to open it with the key of the vectors |
+| `hashes[]` | `domain`, `content`, `hash` | compute `hash` |
+| `digests[]` | `domain`, `content`, `digest` | compute `digest` |
+| `msg_keys[]` | `message_id`, `from`, `subject`, `received_at` (ISO 8601 with offset), `size_bytes`, the joined `content`, `msg_key` | build `content` and compute `msg_key` |
+| `keywords` | `keywords`, `hashes` | compute `hashes`, distinct and sorted |
+
+## Keys
+
+An account's content is sealed with keys of that account, and those keys are stored
+encrypted with the key of the person the account belongs to. PostIMAP knows a person only
+as a *key holder*: an id, and which version of their key is current. A key service outside
+the database holds a person's key while they are unlocked and turns a wrapped key into a
+usable one for a service allowed to have it. PostIMAP never sees a person's key.
+
+### `key_holders`
+
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | The person's id, as the mail server application knows it. |
+| `generation` | readable | insert, update | A counter that goes up whenever the person's key is changed, so that an old key can never come back. |
+| `key_id` | readable | insert, update | A public name of the person's current key. The key cannot be worked out from it. |
+| `updated_at` | readable | read | When the row last changed. |
+
+The consumer may delete rows.
+
+The consumer writes the row. `generation` only grows; an UPDATE lowering it fails. A
+consumer changing a person's key raises it conditionally
+(`UPDATE ... SET generation = generation + 1, key_id = $new WHERE id = $1 AND generation = $read`)
+and rewrites `account_keys.wrapped` of that person's accounts in the same transaction.
+
+### `account_keys`
+
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | insert | Which mail account the key belongs to. |
+| `dav_account_id` | readable | insert | Which calendar and contacts account the key belongs to. |
+| `purpose` | readable | insert | Whether the key encrypts content or makes the fingerprints used for look-ups. |
+| `key_id` | readable | insert | A random name every encrypted value carries, saying which key opens it. |
+| `wrap_id` | readable | insert | The name under which the key was locked; built from ids. |
+| `wrapped` | wrapped | insert, update | The key itself, encrypted with the person's key. It opens only while that person is unlocked. |
+| `retired_at` | readable | update | When a newer key took over for new content. |
+| `resealed_at` | readable | read | When the sync service finished moving its content to the newer key. |
+| `created_at` | readable | read | When the row was written. |
+
+The consumer may delete rows.
+
+- Every account has one `seal` row without `retired_at` and one `lookup` row. PostIMAP does
+  not start an account that lacks either.
+- `wrap_id` and `wrapped` are what the key service needs to hand out the key; PostIMAP
+  passes them on unchanged, together with the holder's `generation` and `key_id`, read in
+  the same statement.
+- **Changing an account's seal key:** in one transaction the consumer sets `retired_at` on
+  the current `seal` row and inserts a new one. From then on both services seal new values
+  with the new key and open old ones with the key they name. PostIMAP re-seals what its
+  tables hold under the retired key and then sets `resealed_at`. The consumer deletes the
+  retired row once it holds no value of that key either; before that the delete fails.
+- **A row during such a change** holds some values naming the old key id and some naming
+  the new one. Both open. Its hashes and digests do not change: the lookup secret is never
+  replaced, since a hash names no key and every stored hash would have to be rewritten at
+  once in both services.
+- Any insert, update or delete here or on `key_holders` sends
+  `{"v": 2, "key_holder_id": "..."}` on the channel `postimap_keys`.
+
+### Locked
+
+An account whose key holder is not unlocked has the state `locked`. It is neither an
+error nor a retry:
+
+- PostIMAP holds no connection for it and writes nothing to it. `error_count`,
+  `state_error` and the retry backoff are untouched.
+- Its rows in `sync_queue`, `outbox` and `dav_sync_queue` are not claimed. They stay
+  `pending` with no attempt spent, however long it takes.
+- When the keys arrive the state moves on by itself, the queues drain, and mail that
+  arrived in the meantime is mirrored as new mail, with journal lines.
 
 ## The write contract is enforced by the database
 
-Migrations create a `NOLOGIN` role, `postimap_app`, and grant it exactly the columns
-listed in this document -- nothing more. A production deployment grants `postimap_app` to
-the consumer's own login role:
+Migrations create a `NOLOGIN` role, `postimap_app`, and grant it exactly the columns marked
+insert or update below. A deployment grants that role to the consumer's login role:
 
 ```sql
 GRANT postimap_app TO your_app_role;
 ```
 
-Writing outside the granted columns fails with `permission denied`, not silently. This is
-the actual mechanism, not a convention documented here and hoped for -- the grant list
-below is authoritative because it's what PostgreSQL checks.
+Writing outside the grants fails with `permission denied`. `INSERT` is scoped the same
+way, which matters for an ORM: a model default is sent on every insert, whether or not
+the calling code names the column. Compile an insert and read the column list it sends.
 
-`INSERT` is scoped the same way, which matters more than it looks: an ORM sending model
-defaults writes columns the calling code never mentions. An `outbox` row created with
-`status = 'sent'` is never claimed by the processor, so the mail simply never leaves and
-nothing reports an error. Column-level grants turn that into a `permission denied` at
-insert time. Compile one of your inserts and read the column list it actually sends
-rather than the one your code names.
+A consumer that writes a sealed column also writes the hash or digest beside it, from the
+same content: `folders.imap_name_hash`, `messages.keywords_hashes`,
+`dav_objects.data_digest`. The database checks that they are present, not that they match.
 
-## Tables
+## Writing nothing when nothing changed
+
+The same content sealed again is other bytes, and the database would take it for a change.
+So:
+
+- **Neither service writes a sealed column whose content is unchanged.** PostIMAP compares
+  digests, or opens the stored value, before it writes. A consumer does the same for what
+  it writes.
+- `dav_objects.data` is guarded in the database as well: an update whose `data_digest`
+  equals the stored one keeps the stored bytes.
+- An UPDATE that leaves a row exactly as it was writes nothing at all: `updated_at` stays,
+  no journal line, no outbound work.
+- `updated_at` moves on every other update of `accounts`, `folders`, `messages`, `outbox`,
+  `dav_accounts`, `dav_collections` and `dav_objects`, except while PostIMAP re-seals a
+  value under a new key: that changes bytes and nothing else, and sets nothing off.
+
+## Mail
 
 ### `accounts`
 
-IMAP/SMTP credentials and connection state for one mailbox.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `key_holder_id` | readable | insert | Whose keys open this account. |
+| `name` | sealed | insert, update | The name the person gave the account, usually the address. `account.name`, text |
+| `connection` | sealed | insert, update | Mail server host, port, user name and password, for receiving and for sending. `account.connection`, json |
+| `is_active` | readable | insert, update | Whether the account is being synced or was paused. |
+| `state` | readable | read | Whether the account is syncing, waiting for its person to unlock, or failing. |
+| `state_error` | sealed | read | The server's or the service's own error message, in full. `account.state_error`, text |
+| `state_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `capabilities` | sealed | read | What the mail server says it supports. `account.capabilities`, json |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-| column | writable | notes |
-|---|---|---|
-| `id` | insert | UUID, generated if omitted |
-| `name` | insert, update | unique display name |
-| `imap_host`, `imap_port` | insert | a different server is a different mailbox: the mirrored UIDs and folder state mean nothing against it, so pointing an account elsewhere means deleting it and adding a new one |
-| `imap_user` | insert, update | the login of the same mailbox, for a provider that renamed it; see [Changing the IMAP login](#changing-the-imap-login) |
-| `imap_password` | insert, update | see [Credentials](#credentials) |
-| `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` | insert, update | optional; required for outbox send |
-| `is_active` | insert, update | set `false` to pause sync without deleting the account |
-| `state` | read-only | `created` \| `syncing` \| `active` \| `error` \| `disabled`, PostIMAP-managed. `error` is not terminal -- see below |
-| `state_error` | read-only | last error message when `state = 'error'` |
-| `capabilities` | read-only | detected server capabilities, jsonb |
-| `created_at` | read-only | |
-| `updated_at` | read-only | maintained automatically on every update |
+The consumer may delete rows.
 
-Inserting a row is how you add an account. PostIMAP detects it via `postimap_events`
-(`type: "account", op: "insert"`) and starts syncing without a restart.
-
-**`error` is a retrying state, not a dead one.** A failure at any point -- including the
-very first connection, so a mail host that is briefly unresolvable while a deployment comes
-up counts -- puts the account in `error` and schedules a retry. Retries are unbounded and
-back off exponentially up to a cap (`src/sync/account-sync.ts`), and each one re-resolves
-the host, so an account recovers on its own once the cause clears; a transient failure can
-still sit in `error` for the length of the current backoff before it does. Watch
-`sync_state.error_count` climbing to tell a retrying account from a stuck one, and treat
-`error` as "not usable right now" rather than as something needing intervention. Only
-`disabled` means PostIMAP has stopped trying.
-
-`sync_state.last_full_sync` separates the two failures worth telling a user apart: it stays
-NULL until an account's first full sync completes, so `state = 'error'` with a NULL
-`last_full_sync` is an account that has never once connected -- wrong host, wrong
-credentials, something the user has to fix -- while a non-NULL one is an account that
-worked and is now having a bad time, which usually fixes itself.
-
-**Deleting an account** is a plain `DELETE` -- `accounts` is the one table a consumer may
-delete from, and it is enough, because every table hanging off it (`folders`, `messages`,
-`attachments`, `sync_queue`, `sync_state`, `sync_audit`, `outbox`) declares
-`ON DELETE CASCADE`:
-
-```sql
-DELETE FROM accounts WHERE id = $1;
-```
-
-This is irreversible and takes the entire mirrored mailbox with it. Nothing is removed
-from the IMAP server -- the mailbox stays exactly as it is and re-adding the account
-re-syncs it. To stop syncing while keeping the data, set `is_active = false` instead.
-PostIMAP sees the delete on `postimap_events` and shuts that account's sync down; an
-in-flight sync at that moment fails harmlessly against the already-removed rows.
-
-Available from service version `1.0.1` (`postimap_info.service_version`); the contract
-version is unchanged, since granting a new permission breaks nothing a consumer already
-does.
-
-**Changing the IMAP login.** When a provider renames the login of a mailbox, update
-`imap_user` (and `imap_password` if it changed with it) instead of deleting the account:
-
-```sql
-UPDATE accounts SET imap_user = $2 WHERE id = $1;
-```
-
-A running account restarts its sync on its own when `imap_user` or `imap_password` is
-written, so the next connection uses the new login; no `is_active` toggle is needed. The
-mirror is kept, and so is anything queued for the server. An outbox row without
-`from_addr` is sent from the new `imap_user`.
-
-This is for a renamed login of the *same* mailbox. If the new login reaches a different
-one, PostIMAP does not notice by itself: each folder is checked against the server's
-`UIDVALIDITY` on its next sync, and a folder whose value differs is wiped and re-mirrored
-from the server. A different mailbox usually has different values, but nothing guarantees
-it, which is why a different mailbox belongs in a new account.
-
-Available from service version `1.12.0`; the contract version is unchanged.
+- `connection` is `{"imap": {"host", "port", "user", "password"}, "smtp": {"host", "port", "user", "password"} | null}`.
+  Without `smtp`, sending dead-letters. An update of it by the consumer restarts the
+  account.
+- `state` is `created`, `syncing`, `active`, `error`, `locked` or `disabled`. `error` is
+  retried without end, with backoff, and each attempt resolves the host again; only
+  `disabled` means PostIMAP has stopped. `sync_state.last_full_sync` being NULL separates
+  an account that never once connected from one that worked before.
+- `state_error_class` (and every other `*_error_class`) is one of `sign_in_refused`,
+  `host_unreachable`, `tls_failed`, `timeout`, `server_refused`, `not_found`, `conflict`,
+  `too_large`, `internal`. The text beside it is sealed.
+- Inserting a row adds an account; its `account_keys` rows go into the same transaction.
+- `DELETE FROM accounts WHERE id = $1` removes the mirror with everything under it,
+  its keys and its journal lines. Nothing is removed from the mail server.
 
 ### `folders`
 
-The IMAP folder list for an account, one row per mailbox.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | insert | Which mailbox the folder belongs to. |
+| `imap_name` | sealed | insert | The folder's full name on the mail server. `folder.imap_name`, text |
+| `imap_name_hash` | hash | insert | Of imap_name, `folder.imap_name`. Shows only whether two rows of one account hold the same folder name; the value itself cannot be worked out from it. |
+| `display_name` | sealed | insert, update | A label the person chose for the folder. `folder.display_name`, text |
+| `separator` | readable | read | The character the mail server puts between folder levels, usually a dot or a slash. |
+| `mailbox_id` | readable | read | An id the mail server gives a folder, by which a renamed folder is recognised. Servers make it up; it is not the name. |
+| `special_use` | readable | read | The folder's role: inbox, sent, drafts, trash, junk, archive. Lists and automatic filing ask the database for it. |
+| `uidvalidity` | readable | read | A number of the mail server's that changes when it renumbers the folder. |
+| `uidnext` | readable | read | The number the mail server will give the next message. |
+| `highestmodseq` | readable | read | The mail server's change counter for the folder. |
+| `total_count` | readable | read | How many messages the folder holds. |
+| `unread_count` | readable | read | How many of them are unread. |
+| `subscribed` | readable | read | Whether the folder is shown in mail programs, as the server reports it. |
+| `idle_requested` | readable | update | Whether new mail in this folder should arrive at once. |
+| `idle_status` | readable | read | Whether the server is being watched for that. |
+| `initial_sync_done` | readable | read | Whether the folder's first full copy has finished. |
+| `backfill_total` | readable | read | How many messages the folder held when its first copy started. |
+| `last_synced_at` | readable | read | When the folder was last compared with the server. |
+| `sync_error` | sealed | read | The server's or the service's own error message, in full. `folder.sync_error`, text |
+| `sync_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `deleted_at` | readable | update | When the folder was removed. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-| column | writable | notes |
-|---|---|---|
-| `imap_name` | insert | set once, when creating a folder -- see [Creating a folder](#creating-a-folder). Not updatable: renaming is not available, see below |
-| `account_id` | insert | which account the folder belongs to |
-| `display_name` | insert, update | a label for your own UI. PostIMAP never sends it to the server |
-| `separator`, `mailbox_id`, `special_use` | read-only | |
-| `subscribed` | read-only | whether the user has subscribed to this folder on the server -- see below |
-| `idle_requested` | update | ask for IMAP push on this folder -- see below |
-| `idle_status` | read-only | what became of that request: `off`, `watching`, `unsupported` or `failed` |
-| `uidvalidity`, `uidnext`, `highestmodseq` | read-only | IMAP sync bookkeeping |
-| `total_count`, `unread_count` | read-only | maintained by trigger on every message change |
-| `last_synced_at`, `sync_error` | read-only | |
-| `deleted_at` | update | set it to delete the folder on the server -- see [Deleting a folder](#deleting-a-folder). PostIMAP also sets it itself when a folder is absent from the server's LIST, and clears it if the folder reappears |
-| `initial_sync_done` | read-only | flips true once the folder's first full sync completes -- see [Backfill suppression](#backfill-suppression) |
-| `backfill_total` | read-only | how many messages the server held when this folder's backfill started -- see [Watching an initial sync](#watching-an-initial-sync) |
-
-The list is reconciled from the server's `LIST` on every sync cycle, so a folder created or
-removed in another mail client appears or is tombstoned without restarting anything.
-
-**Only mailboxes that exist and can be selected get a row.** A parent that exists only as a
-name -- `Archive` when the server holds just `Archive/2026`, or Gmail's `[Gmail]` -- is listed by
-the server as `\Noselect` or `\NonExistent` and has no row. Build a folder tree from the
-`imap_name` and `separator` of the rows that exist, and supply missing parents yourself.
-
-**`subscribed` is not a preference you can set.** IMAP separates folders that *exist* from
-folders the user has chosen to see, and mail clients show the subscribed ones -- it is how
-an account with forty labels does not drown a sidebar. PostIMAP mirrors that state on every
-reconciliation cycle; there is no write grant, because changing it would need a UI control
-that does not exist yet.
-
-🚨 **A server that tracks no subscription state reports every mailbox as subscribed.** Older
-servers answer neither `LSUB` nor `LIST-EXTENDED`, and the correct reading of silence is
-"everything is visible", not "the user subscribed to all forty". So `subscribed = true`
-means *visible*, never *chosen*, and a UI that hides unsubscribed folders correctly shows
-all of them against such a server. `INBOX` is always reported subscribed.
-
-**Asking for push on a folder costs a whole connection, so choose deliberately.** IMAP
-IDLE occupies an entire connection -- one parked in IDLE can do nothing else -- and every
-provider caps how many an account may hold. Where the cap is counted differs and is worth
-knowing before planning around it: some count per account, so the user's own phone and
-webmail draw from the same allowance, while others count per user and source address, in
-which case PostIMAP's watches compete only with each other and with its own sync
-connection. Published numbers are rare, and a provider that does publish one is not
-obliged to keep it. Set `idle_requested = true` on the folders that genuinely need
-near-real-time updates and leave the rest on the interval, which on a CONDSTORE or QRESYNC
-server costs a round trip that finds nothing.
-
-What PostIMAP itself holds is exact: **one connection per account for syncing and sending,
-plus one per watched folder**, so `n` watched folders is `n + 1`. Sizing that against a
-provider is the uncertain half. Dovecot -- which a large share of hosts run -- caps IMAP
-connections per user and source address at 10 by default
-([`mail_max_userip_connections`](https://doc.dovecot.org/2.3/settings/core/#setting-mail_max_userip_connections)),
-and an operator is free to have changed it. Treat that as the shape of the limit rather
-than a guarantee: leave room for a reconnecting watch, which briefly holds its replacement
-and its dying connection at once, and expect the failure to surface as `idle_status =
-'failed'` plus a `sync_notifications` row rather than as anything the folder row predicts.
-
-`idle_status` is PostIMAP's answer, and it is written on every sync cycle:
-
-- `off` -- nothing asked for
-- `watching` -- a connection is open and pushing
-- `unsupported` -- the server does not offer IDLE
-- `failed` -- the watch was requested and is not running. A watch that reconnects with
-  backoff and finally gives up lands here, and also writes a `sync_notifications` row, so a
-  folder silently ceasing to be real-time is something you find out about
-
-The default set comes from `sync.idle_folders` in the service's own configuration, and it
-seeds `idle_requested` **once** -- on the first cycle that considers a folder. After that
-the column is the answer, so switching every folder off stays switched off rather than
-being read as "expressed no preference".
-
-**Renaming a folder is not available.** IMAP `RENAME` also renames every child folder, so
-one command changes the `imap_name` of an unbounded number of other rows -- there is no
-way to express that as a single-row `UPDATE`, and `imap_name` therefore carries no `UPDATE`
-grant. A rename reaches PG only by being made on the server, where PostIMAP mirrors it.
-
-There is no `DELETE` on `folders` either: setting `deleted_at` is the removal, and the row
-survives until retention clears it.
+- A consumer creates a folder by inserting `account_id`, `imap_name` and `imap_name_hash`;
+  PostIMAP issues the `CREATE`. The hierarchy is in the name, joined by `separator`.
+  Creating a name the server already has succeeds.
+- Setting `deleted_at` deletes the folder on the server **with every message in it**; once
+  the server confirms, its messages get `expunged_at` in one transaction, without a line
+  per message. Clearing `deleted_at` does not bring it back.
+- There is no rename and no row delete. `imap_name` carries no update grant: an IMAP
+  rename renames every child folder too.
+- `subscribed` is the server's answer and means *visible*; a server that tracks no
+  subscriptions reports every folder subscribed.
+- `idle_requested` asks for push on a folder; each watched folder costs one connection.
+  `idle_status` is PostIMAP's answer: `off`, `watching`, `unsupported`, `failed`.
+- `backfill_total`, `total_count` and `initial_sync_done` show a first sync: not started
+  (`backfill_total IS NULL`), in flight, finished.
 
 ### `messages`
 
-The mirrored message. Full envelope, parsed body, and flags.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | read | Which mailbox the message is in. |
+| `folder_id` | readable | update | Which folder the message is in. Every list of mail asks the database for it. |
+| `imap_uid` | readable | update | The number the mail server gave the message in its folder. |
+| `thread_id` | readable | read | A random id shared by the messages of one conversation. |
+| `msg_key` | hash | read | Of the Message-ID header and the sender, or sender, subject, date and size when there is no such header, `message.msg_key`. Shows only whether two rows of one account are the same message. It is how everything else (spam verdicts, orders, alerts) stays attached to a message when the mail server renumbers it. |
+| `message_id` | sealed | read | The Message-ID header. `message.message_id`, text |
+| `message_id_hash` | hash | read | Of message_id, `message.message_id`. Shows only whether two rows of one account carry the same Message-ID header; replies are put into their conversation by it. |
+| `in_reply_to` | sealed | read | The In-Reply-To header. `message.in_reply_to`, text |
+| `references` | sealed | read | The References header, as a list. `message.references`, json |
+| `envelope` | sealed | read | What a list row shows: subject, sender, recipients and the first words of the text. `message.envelope`, json |
+| `body_text` | sealed | read | The text of the message. `message.body_text`, text |
+| `body_html` | sealed | read | The formatted version of the message. `message.body_html`, text |
+| `raw_headers` | sealed | read | All headers. `message.raw_headers`, json |
+| `raw_source` | sealed | read | The whole message as it arrived. `message.raw_source`, bytes |
+| `raw_source_digest` | digest | read | Of raw_source, `message.raw_source`. Shows only whether two rows of one account hold the same message, byte for byte. Before an archived message is removed from the mail server, its copy is checked against this. |
+| `received_at` | readable | read | When the message arrived. Lists are sorted by it. |
+| `size_bytes` | readable | read | How large the message is. |
+| `modseq` | readable | read | The mail server's change counter for the message. |
+| `is_truncated` | readable | read | Whether the message was too large to be copied in full. |
+| `is_seen` | readable | update | Read or unread. |
+| `is_flagged` | readable | update | Starred or not. |
+| `is_answered` | readable | update | Whether it was replied to. |
+| `is_draft` | readable | update | Whether it is a draft. |
+| `is_deleted` | readable | update | Whether it is marked for deletion. |
+| `keywords` | sealed | update | The tags on the message, as a list. `message.keywords`, json |
+| `keywords_hashes` | hash | update | Of each tag in keywords, `message.keyword`. Shows how many tags a message has and whether two messages of one account share one; the tags themselves cannot be read. The database compares them to see which tag was added or removed. |
+| `expunged_at` | readable | update | When the message was removed. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-| column | writable | notes |
-|---|---|---|
-| `id` | read-only | UUID |
-| `account_id`, `folder_id` | read-only\* | `folder_id` is writable -- see [Moving a message](#moving-a-message) |
-| `imap_uid` | writable\* | nullable; NULL means an optimistic move is pending -- see below |
-| `message_id`, `subject`, `from_addr`, `to_addrs`, `cc_addrs`, `bcc_addrs`, `reply_to`, `in_reply_to`, `references` | read-only | native jsonb/array, not double-encoded strings. `message_id`, `in_reply_to` and `references` keep the RFC 5322 angle brackets (`<id@host>`) -- matching on a bare `id@host` finds nothing, and does it as a zero-row result rather than an error |
-| `body_text`, `body_html`, `raw_headers`, `raw_source` | read-only | `raw_source` is the full RFC822 bytea; NULL when `is_truncated` |
-| `received_at`, `size_bytes`, `modseq` | read-only | |
-| `is_truncated` | read-only | `true` when the message exceeded `storage.max_message_bytes` at fetch time -- `body_text`/`body_html`/`raw_headers`/`raw_source` and any attachments were never fetched from IMAP and stay NULL/empty; `subject`/`from_addr`/`to_addrs`/etc. are still populated from the envelope |
-| `is_seen`, `is_flagged`, `is_answered` | update | maps to `\Seen`, `\Flagged`, `\Answered` |
-| `is_draft`, `is_deleted` | update | maps to `\Draft` and `\Deleted`. Setting `is_deleted` marks the message for deletion without removing it; use `expunged_at` to actually remove it |
-| `keywords` | update | custom IMAP keywords/labels, `text[]` |
-| `expunged_at` | update | set to soft-delete (see [Deleting a message](#deleting-a-message)); distinct from the `\Deleted` flag, which just marks the message for deletion without removing it |
-| `search_vector` | read-only | generated column, weighted `to_tsvector('simple', ...)` over subject/from/to_addrs/body -- see [Search](#search) |
-| `thread_id` | read-only | groups a conversation -- see [Threading](#threading) |
-| `created_at`, `updated_at` | read-only | `updated_at` changes on any write, PostIMAP's or the app's |
-
-\* `folder_id` and `imap_uid` are writable together as the move operation; see below.
-Everything else in this table is written exclusively by PostIMAP's sync engine.
-
-There is no `INSERT` on `messages`: a row exists because it exists on the IMAP server, and
-the way to create one is to `INSERT` into [`outbox`](#outbox). An `INSERT INTO messages`
-fails with `permission denied`.
-
-#### `id` is not a durable identifier
-
-`messages.id` is stable for as long as the row survives, and the row does not always
-survive. Two things replace a folder's rows wholesale, both of them normal events rather
-than faults:
-
-- **UIDVALIDITY changes.** The server renumbers the folder, which means every stored
-  `imap_uid` now names a different message. PostIMAP deletes the folder's rows and refetches
-  them, and the new rows get new UUIDs.
-- **A folder is renamed on a server without the `OBJECTID` extension.** With `OBJECTID`,
-  PostIMAP matches the folder by its stable `MAILBOXID` and only the name changes. Without
-  it -- and many servers do not advertise it -- the rename is indistinguishable from
-  deleting one folder and creating another, so the old folder is tombstoned with its rows
-  attached and the new one is mirrored from scratch.
-
-A consumer storing its own state against a message -- a classification, a label, a user
-annotation -- should key it on `(account_id, message_id)`, the RFC 5322 header, which the
-sender assigns once and neither event changes. `messages.id` is the right thing to join on
-within a query and the wrong thing to persist as a foreign key.
+- `envelope` is `{"subject", "from", "to", "cc", "bcc", "reply_to", "snippet"}`: `subject`,
+  `from` and `reply_to` are header text or null; `to`, `cc`, `bcc` are lists of header
+  text; `snippet` is the first 200 characters of the message's text with every run of
+  white space turned into one space, empty when there is no text. A list of mail opens
+  this one value per row and nothing else.
+- `message_id`, `in_reply_to` and the entries of `references` keep their angle brackets.
+- `keywords` is a list of strings; NULL means none. A consumer changing the keywords
+  writes `keywords` and `keywords_hashes` together. The database works out from the hashes
+  which keyword was added or removed.
+- A message over `storage.max_message_bytes` has `is_truncated` set and no bodies, raw
+  source or attachments; its envelope is filled from the server's envelope.
+- A consumer may update the marks, `keywords`, `folder_id` with `imap_uid` (a move) and
+  `expunged_at` (a delete). There is no insert: a message exists because the server holds
+  it; [`outbox`](#outbox) creates one.
+- **`id` is not durable.** A UIDVALIDITY change, or a folder renamed on a server without
+  `OBJECTID`, replaces a folder's rows under new ids. `(account_id, msg_key)` is what a
+  consumer stores its own state against.
 
 ### `attachments`
 
-Binary attachment data, one row per attachment, cascade-deleted with its message.
-Read-only: `filename`, `content_type`, `content_id`, `size_bytes`, `data`.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A random id. It names the row and says nothing about what is in it. |
+| `message_id` | readable | read | Which message the attachment belongs to. |
+| `filename` | sealed | read | The file's name. `attachment.filename`, text |
+| `content_type` | readable | read | The kind of file (PDF, picture, calendar invitation), so that invitations and pictures are found without opening every attachment. |
+| `content_id` | sealed | read | The name the message's formatted text uses for an embedded picture. `attachment.content_id`, text |
+| `is_inline` | readable | read | Whether the file is a picture inside the text rather than an attachment to save. |
+| `size_bytes` | readable | read | How large the file is. |
+| `data` | sealed | read | The file. `attachment.data`, bytes |
+| `data_digest` | digest | read | Of data, `attachment.data`. Shows only whether two attachments of one account are the same file. An archived copy is checked against it before the original is removed. |
 
 ### `sync_state`
 
-Per-account sync health: `last_full_sync`, `last_incr_sync`, `sync_tier`,
-`folders_synced`, `folders_total`, `messages_synced`, `error_count`, `last_error`,
-`updated_at`. Read-only, useful for a status page.
-
-### `sync_audit`
-
-Append-only log of what PostIMAP has processed on the outbound path.
-Nothing on the inbound path writes to it. Read-only, useful for debugging -- and purged
-purely on age, so never build anything on a row surviving.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `account_id` | readable | read | Which mailbox. |
+| `last_full_sync` | readable | read | When the whole mailbox was last compared with the server. |
+| `last_incr_sync` | readable | read | When changes were last fetched. |
+| `sync_tier` | readable | read | Which of three methods the mail server allows for fetching changes. |
+| `folders_synced` | readable | read | How many folders are copied. |
+| `folders_total` | readable | read | How many folders there are. |
+| `messages_synced` | readable | read | How many messages are copied. |
+| `error_count` | readable | read | How many attempts in a row have failed. |
+| `last_error` | sealed | read | The server's or the service's own error message, in full. `sync_state.last_error`, text |
+| `last_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `updated_at` | readable | read | When the row last changed. |
 
 ### `sync_notifications`
 
-The durable record of a write that never reached the server. One row per operation that
-gives up permanently -- never one per retry.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A running number. |
+| `account_id` | readable | read | Which mailbox. |
+| `message_id` | readable | read | Which message. |
+| `folder_id` | readable | read | Which folder. |
+| `outbox_id` | readable | read | Which message to send. |
+| `error` | sealed | read | The server's or the service's own error message, in full. `sync_notification.error`, text |
+| `detail` | sealed | read | What was attempted, with the subject and recipients of the message at that time. `sync_notification.detail`, json |
+| `action` | readable | read | What could not be done: mark, move, delete, send, save a draft. |
+| `error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `acknowledged_at` | readable | update | When the person dismissed the notice. |
+| `reverted_at` | readable | read | When the local copy was put back to what the server holds. |
+| `created_at` | readable | read | When the row was written. |
 
-| column | writable | notes |
-|---|---|---|
-| `acknowledged_at` | update | set it when the user has seen the notification. The only writable column on this table |
-| `action` | read-only | `flag_add`, `flag_remove`, `move`, `delete`, `send`, `draft`, `append`, `sent_copy` (a `send` whose SMTP delivery succeeded but whose Sent-folder copy could not be saved) |
-| `message_id`, `folder_id`, `outbox_id` | read-only | what the operation was about. Nullable, and set to NULL if the row they point at is later purged |
-| `error` | read-only | the server's message, in full |
-| `detail` | read-only | what was attempted, plus the subject and RFC 5322 `Message-ID` captured at the time, so the row still renders after the message it names is gone |
-| `reverted_at` | read-only | set once PostIMAP has re-read that message from the server, so the mirror now shows the server's truth rather than the value that failed. NULL means it has not -- either the check could not be made, or there was nothing to put back (a failed folder create or delete, which the next `LIST` reconciles on its own). Do not render NULL as "still in progress" |
-| `created_at` | read-only | |
+One row per write that was given up for good, never one per retry. `detail` is
+`{"attempted": ..., "subject", "to", "message_id"}` as far as known, so the row can be
+shown after its message is gone. PostIMAP puts the mirror right for that one message and
+then sets `reverted_at`. Retention removes acknowledged rows only.
 
-The whole notification list for an account is one query, and it is what the partial index
-on this table is built for:
+### `sync_audit`
 
-```sql
-SELECT * FROM sync_notifications
-WHERE account_id = $1 AND acknowledged_at IS NULL
-ORDER BY created_at DESC;
-```
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A running number. |
+| `account_id` | readable | read | Which mailbox. |
+| `direction` | readable | read | Whether the change went to the server or came from it. |
+| `action` | readable | read | What was done: mark, move, delete, send. |
+| `message_id` | readable | read | Which message. |
+| `folder_id` | readable | read | Which folder. |
+| `detail` | sealed | read | What exactly was sent. `sync_audit.detail`, json |
+| `created_at` | readable | read | When the row was written. |
 
-Dismissing one is `UPDATE sync_notifications SET acknowledged_at = now() WHERE id = $1`,
-and "mark all as read" is the same statement with
-`WHERE account_id = $1 AND acknowledged_at IS NULL`.
-
-**Do not poll this table.** Every insert fires a `notification` event on `postimap_events`;
-listen for that and re-query.
-
-**Acknowledgement is account-wide, not per person.** PostIMAP models accounts -- mailboxes
--- and has no concept of a user. A consumer with several people sharing one mailbox builds
-its own per-user read state keyed on `(account_id, sync_notifications.id)`; this column
-tells it that *somebody* dealt with it.
-
-**Retention never removes an unacknowledged row.** The purge is keyed on `acknowledged_at`,
-not `created_at` (`retention.notifications_days`), so a notification nobody has seen stays
-however old it gets. That is safe because a row is written only when an operation reaches a
-terminal failure.
+Append-only, written on the outbound path, purged by age.
 
 ### `sync_queue`
 
-PostIMAP's internal outbound work queue. Not part of the contract -- no grants, and the
-schema of this table is not guaranteed stable across releases. If you need to know when a
-message changed, listen to `postimap_events`, not this table.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | none | A running number. |
+| `account_id` | readable | none | Which mailbox. |
+| `message_id` | readable | none | Which message. |
+| `folder_id` | readable | none | Which folder. |
+| `action` | readable | none | What is to be done: set or clear a mark, move, delete, create or delete a folder. |
+| `payload` | readable | none | What the action needs: folder ids, the mail server's message numbers, standard marks such as read or starred. A tag or a folder name is in it only in its encrypted form. |
+| `error` | sealed | none | The server's or the service's own error message, in full. `sync_queue.error`, text |
+| `status` | readable | none | Whether the work is waiting, running, done or given up. |
+| `attempts` | readable | none | How often it was tried. |
+| `max_attempts` | readable | none | How often it may be tried. |
+| `error_class` | readable | none | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `created_at` | readable | none | When the row was written. |
+| `processed_at` | readable | none | When it was done. |
+| `next_retry_at` | readable | none | When it is tried next. |
+
+Internal: no grants, and its shape may change with any release. A consumer that wants to
+know what changed reads the journal.
 
 ### `outbox`
 
-Send and draft composition, plus appending a message that already existed elsewhere onto
-the server verbatim. App-writable insert surface; for `kind = 'send'`/`'draft'` PostIMAP
-composes the MIME message once (nodemailer's MailComposer -- the same raw bytes are what's
-transmitted and what's appended, so the Sent copy can never drift from what was actually
-sent), sends it over the account's SMTP settings for `kind = 'send'`, and APPENDs a copy to
-the folder with `special_use = 'sent'` (`kind = 'send'`) or `special_use = 'drafts'`
-(`kind = 'draft'`). The appended message then flows back into `messages` through the
-normal inbound sync path, `thread_id` included. Many servers file their own copy of mail
-submitted over SMTP; after a send PostIMAP looks for the message's Message-ID in the Sent
-folder first and appends only when no copy is there, so a send lands in Sent once either
-way.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | insert | Which mailbox it is sent from. |
+| `kind` | readable | insert | Whether this is a message to send, a draft, or a message to put back. |
+| `draft` | sealed | insert | Sender, recipients, subject, text and reply headers of the message. `outbox.draft`, json |
+| `raw_source` | sealed | insert | A whole message to put back as it was. `message.raw_source`, bytes |
+| `target_folder_id` | readable | insert | Which folder a message is put back into. |
+| `internal_date` | readable | insert | The arrival date a message put back keeps. |
+| `replaces_message_id` | readable | insert | Which earlier draft this one replaces. |
+| `status` | readable | read | Whether it is waiting, being sent, sent or given up. |
+| `error` | sealed | read | The server's or the service's own error message, in full. `outbox.error`, text |
+| `error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `attempts` | readable | read | How often sending was tried. |
+| `max_attempts` | readable | insert | How often it may be tried. |
+| `next_retry_at` | readable | read | When it is tried next. |
+| `sent_message_id` | sealed | read | The Message-ID header the message was sent with. `message.message_id`, text |
+| `sent_msg_key` | hash | read | Of the sent message, `message.msg_key`. The fingerprint the sent message will have in the mailbox, so that it can be found there. |
+| `sent_at` | readable | read | When it was sent. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-`kind = 'append'` composes nothing and sends nothing: the row's own `raw_source` bytes are
-APPENDed to `target_folder_id` exactly as given, with `flags` and `internal_date` if
-supplied. See [Appending a message](#appending-a-message).
+- `draft` is `{"from", "to", "cc", "bcc", "subject", "body_text", "body_html", "in_reply_to", "references", "flags"}`,
+  every member optional. For `send` and `draft` PostIMAP composes the message once, sends
+  it (`send`), and appends the same bytes to the Sent or Drafts folder unless the server
+  filed its own copy.
+- `kind = 'append'` composes and sends nothing: `raw_source` is appended to
+  `target_folder_id` with `draft.flags` (IMAP flags and keywords in one list) and
+  `internal_date`.
+- `status` goes `pending`, `processing`, then `sent`, `failed` (retried with backoff) or
+  `dead`. `sent` means done for every kind. A row is not attempted while its account has
+  no working connection or is locked.
+- `sent_msg_key` is the `msg_key` the message has in `messages` once it syncs back.
+- `replaces_message_id` names a message this row supersedes; it is removed after the
+  replacement is on the server.
 
-| column | writable | notes |
-|---|---|---|
-| `account_id`, `kind` | insert | `kind` is `'send'`, `'draft'` or `'append'` |
-| `from_addr` | insert | falls back to `accounts.imap_user` if omitted; unused for `kind = 'append'` |
-| `to_addrs`, `cc_addrs`, `bcc_addrs`, `subject`, `body_text`, `body_html`, `in_reply_to`, `references` | insert | structured fields; PostIMAP composes the MIME. Unused for `kind = 'append'` |
-| `raw_source` | insert | the exact RFC822 bytes to APPEND. Required for `kind = 'append'`, unused otherwise |
-| `target_folder_id` | insert | `folders.id` to append into, `ON DELETE SET NULL`. Required for `kind = 'append'`, unused otherwise |
-| `flags` | insert | IMAP flags and keywords to set on the appended message, mixed freely in one array; optional, only meaningful for `kind = 'append'` -- see the worked example for the SQL |
-| `internal_date` | insert | the APPEND date-time argument (RFC 3501); optional, only meaningful for `kind = 'append'` -- omitted, the server stamps the current time, same as an ordinary APPEND with no date given |
-| `status` | read-only | `pending` -> `processing` -> `sent` \| `failed` (retried) \| `dead` (retries exhausted). `sent` is PostIMAP's own "done" state for every kind, `kind = 'append'` included -- nothing was transmitted |
-| `error`, `attempts`, `max_attempts`, `next_retry_at` | read-only | `max_attempts` defaults to 5, insertable if a row needs a tighter or looser cap; `next_retry_at` is when a `failed` row will be retried |
-| `sent_message_id` | read-only | the Message-ID header of the composed (`send`/`draft`) or appended (`append`) message; set the moment SMTP accepts a send, before the Sent APPEND, so a retried APPEND never resends. For `kind = 'append'`, read directly out of `raw_source`'s own header block once the append succeeds |
-| `sent_at` | read-only | set only for `kind = 'send'`; `NULL` for `draft` and `append` alike -- neither is a send, and both are read through `updated_at` |
-| `replaces_message_id` | insert | the `messages.id` this row supersedes, removed once the replacement is on the server -- see [Editing a draft](#editing-a-draft). Unused for `kind = 'append'` |
+### `outbox_attachments`
 
-A `failed` row is retried with exponential backoff up to `max_attempts`, then moves to
-`dead` -- a state visible in `status` and in the `postimap_events` `outbox`/`update`
-event, not a row silently stuck retrying forever. `dead` most commonly means the account
-has no `smtp_host`/`smtp_port` configured (for `kind = 'send'`) or no folder with the
-expected `special_use` exists yet.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `outbox_id` | readable | insert | Which message the file goes with. |
+| `meta` | sealed | insert | File name, kind of file and, for a picture inside the text, its name there. `outbox_attachment.meta`, json |
+| `data` | sealed | insert | The file. `attachment.data`, bytes |
 
-A row is not attempted while its account has no working IMAP connection: it stays
-`pending`, with no attempt spent, until the connection is up, so an account in `error` holds
-its outbox back rather than dead-lettering it. A row can also stay `processing` for longer
-than a send takes when the attempt holding it stalls. PostIMAP never starts it a second time,
-since that could deliver the mail twice; it settles when that attempt does, or returns to
-`pending` when the service next starts.
-
-`outbox_attachments` (`outbox_id`, `filename`, `content_type`, `data`, `content_id`) is
-insert/select only, the same pattern as `outbox` itself -- attach files before the send is
-picked up. `content_id` is optional; when set, the attachment is embedded inline
-(`Content-Disposition: inline`, a `Content-ID` header carrying the value) instead of
-offered as a download, and a matching `cid:<content_id>` reference inside `body_html`
-resolves to it -- the same mechanism a browser uses for `<img src="cid:...">`. Any string
-works as long as it is unique within the message; there is no server-side uniqueness
-check. Omitting `content_id` composes an ordinary attachment, exactly as before.
-
-## Credentials
-
-`imap_password` and `smtp_password` are `bytea` with a 1-byte format prefix:
-
-- `0x00` -- the remaining bytes are the UTF-8 plaintext password.
-- `0x01` -- AES-256-GCM: `[12-byte IV][ciphertext][16-byte auth tag]`.
-
-**A consumer always writes format `0x00`.** PostIMAP is the only party that ever produces
-format `0x01`, when `encryption_key` is configured. This means a consumer never
-implements the encryption format at all:
-
-```sql
-UPDATE accounts SET imap_password = '\x00' || convert_to('the-plaintext-password', 'UTF8')
-WHERE id = $1;
-```
-
-The format byte is authoritative on read, independent of whether a decryption key happens
-to be configured, so toggling `ENCRYPTION_KEY` on an existing deployment cannot silently
-corrupt stored credentials the way an unversioned format would.
-
-**When the encryption actually happens.** PostIMAP rewrites an account's plaintext
-credentials to format `0x01` when it starts syncing that account -- on service startup,
-when a new account is picked up, whenever a disabled account is re-activated, and when
-`imap_user` or `imap_password` is written on a running account, which restarts that
-account's sync. So a credential is at rest in plaintext between the `INSERT`/`UPDATE` that
-writes it and the next start of that account, and it stays plaintext for as long as an
-account is inactive. `smtp_user` and `smtp_password` are read for every send, so a new
-value is used by the next one; a rewritten `smtp_password` is re-encrypted at the next
-start of the account.
-
-With no `encryption_key` configured, nothing is ever rewritten and credentials stay in
-whatever format they were written in.
-
-## postimap_events
-
-One NOTIFY channel for every row change a consumer might care about, on `messages`,
-`folders`, `accounts`, and `outbox`, plus the report that an outbound write never reached
-the server. Every payload is valid JSON (the standard `pg-listen` library silently drops
-anything that isn't).
-
-```json
-{
-  "v": 1,
-  "type": "message",
-  "op": "update",
-  "id": "9f2b...",
-  "account_id": "1a3c...",
-  "folder_id": "77e1...",
-  "origin": "app",
-  "changed": ["is_seen"]
-}
-```
-
-| field | meaning |
-|---|---|
-| `v` | payload version, currently `1` |
-| `type` | `"message"` \| `"folder"` \| `"account"` \| `"outbox"` \| `"notification"` \| `"sync_error"` |
-| `op` | `"insert"` \| `"update"` \| `"delete"`, plus `"sync_complete"` for folders (see below) |
-| `id` | the row's own id |
-| `account_id` | always present, the account the row belongs to -- filter on this in a multi-account consumer |
-| `folder_id` | present for message and folder events. On a move this is the destination |
-| `old_folder_id` | the folder a message was moved out of. Present only on a message update whose `changed` includes `folder_id`, and omitted entirely otherwise |
-| `origin` | `"sync"` when PostIMAP made the write, `"app"` when a consumer did |
-| `changed` | which columns changed, for `op = "update"`. Message, folder and account insert/delete payloads omit the key; an outbox insert carries it as `null`. Test it for truthiness rather than presence. For an account it is a subset of `is_active`, `state`, `name`, `imap_user`, `imap_password`; the last two name a column a consumer wrote (never its value) and are not reported for PostIMAP's own re-encryption of a password |
-
-Only a bounded set of columns fires an update event per type -- the ones a UI plausibly
-needs to react to. High-frequency internal bookkeeping (folder `uidvalidity`/`uidnext`,
-`total_count`/`unread_count`, `last_synced_at`) does not fire its own event on every sync
-cycle; re-read the row (or react to a message event in that folder) if you need current
-counts.
-
-```sql
-LISTEN postimap_events;
-```
-
-```python
-# psycopg example
-conn.execute("LISTEN postimap_events")
-for notify in conn.notifies():
-    event = json.loads(notify.payload)
-    if event["account_id"] != my_account_id:
-        continue
-    ...
-```
-
-### When an outbound write fails
-
-A write to a granted column is accepted by the database immediately and reaches the server
-afterwards. Between those two moments it can fail: the folder is gone, the credential
-stopped working, the server rejects the flag. PostIMAP retries with backoff, and when the
-retries are exhausted it gives up on that operation permanently and says so:
-
-```json
-{ "v": 1, "type": "sync_error", "op": "dead", "id": "4021", "account_id": "1a3c...",
-  "message_id": "9f2b...", "folder_id": "77e1...", "action": "flag_add",
-  "error": "NO [CANNOT] Invalid flag", "origin": "sync" }
-```
-
-`id` identifies the abandoned operation, not a row in any table a consumer can read.
-`message_id` follows the channel's convention of `<table>_id` naming a primary key, so it
-is the `messages.id` of the row the consumer wrote -- not the `messages.message_id` header
-column -- and it is what to correlate on. `action` is one of `flag_add`, `flag_remove`,
-`move`, `delete`. `error` is the server's message, truncated to 500 characters. `origin`
-is always `"sync"`: abandoning an operation is PostIMAP's decision, never a consumer's.
-
-This is the only notice that a write diverged. The column in `messages` still holds the
-value the consumer wrote, and it stays that way until an inbound sync reads the server's
-state and overwrites it -- which arrives as an ordinary `origin: "sync"` update,
-indistinguishable from someone changing the same message in another mail client. A
-consumer that needs to surface "this didn't stick" has to act on this event; there is no
-retry counter to poll, since `sync_queue` carries no consumer grant.
-
-**The durable record is `sync_notifications`**, and for a general notification centre that
-is the better thing to build on: it survives, it can be acknowledged, and it covers failed
-sends as well as failed sync operations. Its insert fires its own event:
-
-```json
-{ "v": 1, "type": "notification", "op": "insert", "id": "17", "account_id": "1a3c...",
-  "message_id": "9f2b...", "folder_id": "77e1...", "action": "flag_add", "origin": "sync" }
-```
-
-Here `id` is the `sync_notifications.id`, so the row is directly readable. Both events fire
-for a failed sync operation -- `sync_error` is the older, narrower signal that names the
-abandoned queue entry; `notification` names the row you can read, acknowledge and show. A
-failed send fires only `notification`, plus the ordinary `outbox` update carrying
-`status = 'dead'`.
-
-**The mirror is put right immediately, and for that one message only.** A general resync
-would not do it: the server never saw the write, so on a CONDSTORE or QRESYNC server there
-is no change for it to report and nothing would be corrected. So PostIMAP undoes the
-specific operation instead -- re-reading the message's flags from the server for a failed
-flag change, restoring `folder_id` and `imap_uid` for a failed move, clearing `expunged_at`
-for a failed delete -- and sets `reverted_at` once it has. A row with `reverted_at` still
-NULL is one where the consumer's value may still be sitting in the column.
-
-**A batch is not atomic, and cannot be made so.** One SQL transaction moving three messages
-and flagging two becomes five independent IMAP operations, any subset of which can fail;
-IMAP offers no transaction to map onto. Each gets its own notification, so it is always
-clear *which* ones did not land -- but a UI must not present a batch as all-or-nothing.
-
-### Backfill suppression
-
-An account's initial full sync of a folder can be hundreds or thousands of messages. Firing
-a `message`/`insert` event per row would mean a fresh consumer sees every piece of
-historical mail as if it just arrived -- the exact failure a "does this look like a new
-incoming email" classifier needs to avoid.
-
-While a folder's first full sync is in progress, per-row `message` events are suppressed
-entirely. When the folder finishes, a single event fires instead:
-
-```json
-{ "v": 1, "type": "folder", "op": "sync_complete", "id": "77e1...", "account_id": "1a3c...", "folder_id": "77e1...", "origin": "sync", "backfill": true }
-```
-
-`folders.initial_sync_done` flips to `true` at the same moment. A consumer that wants to
-distinguish "this insert is backfill" from "this is new mail" doesn't need any timestamp
-heuristics: subscribe, and nothing arrives per-message until `sync_complete` fires; every
-message event after that point is real-time.
-
-A later full resync of an already-synced folder (for example after a UIDVALIDITY change)
-is not backfill and is not suppressed -- `initial_sync_done` only transitions once, on the
-folder's first sync.
-
-### Watching an initial sync
-
-Suppression is what makes a first sync quiet, and a first sync of a real mailbox runs long
-enough that quiet is indistinguishable from stuck. Three columns on `folders` carry the
-progress instead, and none of them needs polling IMAP:
-
-| column | meaning during a backfill |
-|---|---|
-| `backfill_total` | how many messages the server reported when this folder started. `NULL` until then |
-| `total_count` | how many are mirrored so far. Advances per message, throughout |
-| `initial_sync_done` | `false` while the folder is in flight, `true` when it finishes |
-
-So the three states of a folder read directly off the row: `backfill_total IS NULL` means
-not started, set with `initial_sync_done = false` means **this is the folder being worked
-on right now**, and `initial_sync_done = true` means finished. Only one folder per account
-is ever in the middle state -- folders are synced one after another.
-
-```sql
-SELECT imap_name, total_count, backfill_total, initial_sync_done
-FROM folders
-WHERE account_id = '1a3c...' AND deleted_at IS NULL
-ORDER BY initial_sync_done, imap_name;
-```
-
-`backfill_total` is watched by the folder event trigger, so the start of each folder
-arrives as an ordinary `folder`/`update` with `changed: ["backfill_total"]` -- that is the
-push signal for "now working on this folder, and it holds N messages". The numerator is
-not pushed: `total_count` moves once per message, and a NOTIFY per row is the storm
-suppression exists to prevent. Poll it on whatever interval the UI redraws at.
-
-`total_count` counts mirrored, non-expunged rows rather than progress through this
-particular run, so it can briefly exceed `backfill_total` when PG holds messages the server
-has since dropped -- those are expunged at the end of the same run. Clamp the bar at 100%.
-
-Account-level progress lives in `sync_state` (`folders_synced`, `folders_total`,
-`messages_synced`), which advances **between** folders. It is the right number for "3 of 11
-folders done" and the wrong one for anything finer -- during a large folder it does not
-move at all.
-
-## postimap_commands
-
-A consumer can ask PostIMAP to do something out of band:
-
-```sql
-SELECT pg_notify('postimap_commands', '{"v":1,"action":"sync","account_id":"1a3c..."}');
-```
-
-| action | payload | effect |
-|---|---|---|
-| `sync` | `{"account_id": "..."}` | trigger an immediate incremental sync for that account, without waiting for the next periodic cycle |
-
-This is the only command defined in this contract version. The channel and envelope shape
-(`v`, `action`) are stable; more actions may be added in later versions without breaking
-existing consumers, the same way `postimap_events` is extensible by `type`.
-
-## Testing a sign-in
-
-Before adding an account, a consumer can find out whether a set of credentials works.
-It inserts a row into `sign_in_probes`; PostIMAP connects, signs in, reports a result for
-each half, and creates nothing. Every half connects exactly the way an account with the
-same values does -- the same choice of TLS by port, the same certificate checking -- so a
-probe that signs in predicts an account that signs in.
-
-```sql
-INSERT INTO sign_in_probes (
-  imap_host, imap_port, imap_user, imap_password,
-  smtp_host, smtp_port, smtp_user, smtp_password
-) VALUES (
-  'imap.example.com', 993, 'me@example.com', '\x00' || convert_to('hunter2', 'UTF8'),
-  'smtp.example.com', 465, 'me@example.com', '\x00' || convert_to('hunter2', 'UTF8')
-)
-RETURNING id;
-```
+`meta` is `{"filename", "content_type", "content_id"}`. With a `content_id` the file is
+embedded and `cid:<content_id>` in `body_html` refers to it.
 
 ### `sign_in_probes`
 
-| column | writable | notes |
-|---|---|---|
-| `id` | insert | UUID, generated if omitted |
-| `imap_host`, `imap_port`, `imap_user`, `imap_password` | insert | incoming mail, as on [`accounts`](#accounts) |
-| `smtp_host`, `smtp_port`, `smtp_user`, `smtp_password` | insert | outgoing mail, as on `accounts` |
-| `dav_url`, `dav_username`, `dav_password` | insert | calendars and contacts, as on [`dav_accounts`](#dav_accounts) |
-| `status` | read-only | `pending` -> `running` -> `done` |
-| `imap_result`, `smtp_result`, `dav_result` | read-only | one of the results below once `status = 'done'`; NULL for a half the row did not ask about |
-| `imap_error`, `smtp_error`, `dav_error` | read-only | what the server said, or what went wrong on the way to it; NULL on `signed_in` |
-| `created_at`, `started_at`, `finished_at` | read-only | |
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `key_holder_id` | readable | insert | Whose test it is. |
+| `key_id` | readable | insert | A random name saying which key opens the request. |
+| `wrap_id` | readable | insert | The name under which that key was locked; built from ids. |
+| `wrapped` | wrapped | insert | The key the request is encrypted with, itself encrypted with the person's key. |
+| `request` | sealed | insert | The addresses, user names and passwords to test. Removed as soon as the test starts. `probe.request`, json, probe key |
+| `status` | readable | read | Whether the test is waiting, running or done. |
+| `imap_result` | readable | read | Whether receiving mail worked. |
+| `imap_error` | sealed | read | The server's or the service's own error message, in full. `probe.error`, text, probe key |
+| `imap_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `smtp_result` | readable | read | Whether sending mail worked. |
+| `smtp_error` | sealed | read | The server's or the service's own error message, in full. `probe.error`, text, probe key |
+| `smtp_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `dav_result` | readable | read | Whether calendars and contacts worked. |
+| `dav_error` | sealed | read | The server's or the service's own error message, in full. `probe.error`, text, probe key |
+| `dav_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `created_at` | readable | read | When the row was written. |
+| `started_at` | readable | read | When the test started. |
+| `finished_at` | readable | read | When it finished. |
 
-Each half is optional, and a half is all or nothing: one whose host (or URL) is set needs
-its port, user and password as well, which the table's `CHECK` constraints refuse at insert
-time. A row asking about no half at all is refused the same way. The halves of one probe
-run at the same time.
+The consumer may delete rows.
 
-**Passwords** use the [Credentials](#credentials) format, and a consumer writes `0x00` as
-it does for an account. They are insert-only: there is no `SELECT` grant on the three
-password columns, so not even the consumer that wrote one can read it back. PostIMAP clears
-all three in the same statement that claims the row, before it connects anywhere; a
-password is never logged, never copied anywhere else, and never part of a result or a
-notification. Should a server ever repeat it in a reply, the stored text has it replaced by
-`***`.
+A test of credentials before an account exists. The consumer makes a one-off seal key,
+stores it wrapped in the row, and seals `request` with it:
+`{"imap": {"host", "port", "user", "password"} | null, "smtp": {...} | null, "dav": {"url", "username", "password"} | null}`.
+PostIMAP removes `request` when it starts the test and writes a result per part (`ok` or
+`failed`) with a sealed error and its class. The channel `postimap_probes` carries
+`{"v": 2, "id", "status"}` on insert and when the row is `done`.
 
-**How a half connects.** There is no separate security setting, on a probe or on an
-account; the port decides it:
+## The journal
 
-- IMAP: port 993 is TLS from the first byte, port 143 requires STARTTLS, any other port
-  starts in plain text and upgrades with STARTTLS when the server offers it. Signing in is
-  followed by opening `INBOX` read-only, which is the first thing an account's sync does.
-- SMTP: port 465 is TLS from the first byte, any other port upgrades with STARTTLS when the
-  server offers it. `AUTH` with the given user and password, then `QUIT`: nothing is sent.
-- DAV: a `PROPFIND` for `current-user-principal` at the URL with HTTP Basic auth, the first
-  request a DAV account makes.
+Every change a consumer might care about writes one line into `journal`, in the
+transaction that makes the change, and sends the same line as JSON on the channel
+`postimap_events`. A line says what changed and never what it changed to.
 
-Certificates are checked as the service's configuration says for each protocol
-(`imap.tls_reject_unauthorized`, `smtp.tls_reject_unauthorized`,
-`dav.tls_reject_unauthorized`), the same setting its accounts are held to.
-
-### Results
-
-| result | meaning |
-|---|---|
-| `signed_in` | the server accepted the credentials. For IMAP, `INBOX` opened as well; for DAV, the server named the user's principal |
-| `auth_failed` | the server refused the credentials. The error column holds its reply as given -- `Authentication failed.` from an IMAP server, `535 5.7.8 Authentication failed.` from an SMTP one, `401 Unauthorized` for DAV. A provider that wants an app password, or has IMAP switched off for the mailbox, says so here if it says so anywhere, so show this text to the person rather than a paraphrase |
-| `unreachable` | nothing answered at that address: the name does not resolve, the connection was refused, or there is no route to the host. Wrong host or port, or the server is down. The error column holds the network error |
-| `tls_failed` | the TLS handshake or the certificate check failed. The error column names which (`self-signed certificate`, a hostname mismatch, an expired certificate) |
-| `timeout` | a connection was made, but no answer came within the service's `probe.timeout_seconds`. Most often a server that expects TLS from the first byte on a port other than 993 or 465, which PostIMAP reaches in plain text, or a port that belongs to a different protocol |
-| `mailbox_unavailable` | IMAP only: signed in, but `INBOX` could not be opened. The error column holds the server's reply |
-| `not_found` | DAV only: the URL answered, but not as a calendar or contacts server for this user -- an HTTP error such as `404 Not Found`, or no principal in the reply. The URL is the thing to check |
-| `failed` | anything else, with the error column saying what -- including an SMTP server answering `AUTH` with a temporary `4xx` error, which is no verdict on the credentials. A probe cut short by a restart of PostIMAP ends here too, with an error saying so: its passwords were already gone, so it cannot be resumed, and a new probe is the answer |
-
-### Reading the result
-
-```sql
-LISTEN postimap_probes;
-```
-
-Every insert and every probe that finishes fires a notification on its own channel,
-`postimap_probes` -- not on `postimap_events`, since a probe belongs to no account:
+| column | form | consumer | holds |
+|---|---|---|---|
+| `seq` | readable | read | A running number. |
+| `xid` | readable | read | The number of the database transaction that wrote the line; it is what lets readers miss none. |
+| `tag` | readable | read | A random number by which a reader recognises its place after the database was restored. |
+| `at` | readable | read | When the change happened. |
+| `account_id` | readable | read | Which account changed. |
+| `type` | readable | read | What kind of thing changed: message, folder, event, contact. |
+| `op` | readable | read | Whether it was added, changed or removed. |
+| `row_id` | readable | read | The id of what changed. |
+| `container_id` | readable | read | The folder, calendar or address book it is in. |
+| `old_container_id` | readable | read | Where it was before, when it was moved. |
+| `msg_key` | hash | read | Of the message, `message.msg_key`. The message's fingerprint, the same as in the list of messages. |
+| `changed` | readable | read | Which fields changed, by name: read mark, folder, tags. |
+| `origin` | readable | read | Whether the change came from the mail server or from this application. |
+| `replay` | readable | read | Whether the line is about mail that was copied again after the mail server renumbered a folder. |
 
 ```json
-{ "v": 1, "id": "5b0e...", "status": "done" }
+{"v": 2, "seq": 4117, "xid": 90233, "type": "message", "op": "update", "id": "9f2b...",
+ "account_id": "1a3c...", "container_id": "77e1...", "origin": "app", "changed": ["is_seen"]}
 ```
 
-On `"status": "done"` for your `id`, read the row. The payload names the row and nothing
-else. Polling the row's `status` works just as well; a probe ends within
-`probe.timeout_seconds` of being claimed, and against a reachable server usually within a
-second or two -- longer when a server deliberately delays its answer to a wrong password.
+| `type` | `op` | `container_id` | `changed` is a subset of |
+|---|---|---|---|
+| `account` | `insert`, `update`, `delete` | | `is_active`, `state`, `name`, `connection` |
+| `folder` | `insert`, `update`, `delete`, `sync_complete` | the folder | `imap_name`, `display_name`, `special_use`, `deleted_at`, `backfill_total` |
+| `message` | `insert`, `update`, `delete` | its folder; `old_container_id` on a move | `is_seen`, `is_flagged`, `is_answered`, `is_draft`, `is_deleted`, `keywords`, `folder_id`, `imap_uid`, `expunged_at`, `envelope`, `received_at` |
+| `outbox` | `insert`, `update`, `delete` | | `status` |
+| `notification` | `insert` | the folder | |
+| `dav_account` | `insert`, `update`, `delete` | | `is_active`, `state`, `name`, `connection` |
+| `dav_collection` | `insert`, `update`, `delete`, `sync_complete` | the collection | `display_name`, `color`, `deleted_at`, `sync_error`, `read_only`, `backfill_total` |
+| `dav_object` | `insert`, `update`, `delete` | its collection; `old_container_id` on a move | `data`, `collection_id`, `deleted_at`, `etag`, `envelope`, `dtstart`, `dtend`, `status` |
+| `dav_notification` | `insert` | the collection | |
 
-Delete the row once it has been read:
+- `account_id` is the mail account's id or the DAV account's id.
+- `origin` is `sync` when PostIMAP made the write and `app` when a consumer did.
+- The NOTIFY payload also carries `backfill: true` on `sync_complete`, and `action`,
+  `error_class` and `message_id` or `object_id` on a notification. Internal bookkeeping
+  (`uidnext`, counts, `last_synced_at`, sync tokens) writes no line.
+- **A first sync is silent.** While a folder or collection is synced for the first time
+  its rows write no lines; one `sync_complete` line follows. Deleting a folder expunges
+  its messages without a line each.
+- **`replay`** is true on lines about mail PostIMAP mirrors again after the server
+  renumbered a folder. Such mail is not new: a consumer indexes it and does not announce
+  it or act on it again.
+- **Deleting an account** removes its lines and leaves one `account`/`delete` line.
+
+### Reading it
+
+A consumer keeps a position `(xid, seq)` per account and per purpose, and reads:
 
 ```sql
-DELETE FROM sign_in_probes WHERE id = $1;
+SELECT * FROM journal_after($account, $xid, $seq, 200);
 ```
 
-Rows that are not deleted are removed anyway, `probe.retention_seconds` after they were
-inserted, whatever their state.
+The lines come back in the order of `(xid, seq)`, and only those whose transaction number
+is below every transaction still running. Both parts matter. `seq` alone is not an order
+a reader can follow: a transaction that took its number earlier can commit its line later,
+and a reader that had passed that number would never see it. Do not read the table with
+`seq > $last`.
 
-### Bounds
+- The position to store is the `(xid, seq)` of the last line handled, with its `tag`.
+- A line becomes readable when every transaction that started before it has ended. So a
+  NOTIFY can arrive a moment before its line is readable: read again shortly after a
+  wake-up that brought nothing, and on a timer.
+- **No transaction that has written anything may stay open across a network call**, in
+  either service: while it is open, nobody's journal moves.
+- `SELECT * FROM journal_now()` is a position after every readable line, for a reader that
+  starts with what comes next.
+- `SELECT journal_cursor_state($account, $xid, $seq, $tag)` answers `current`, `gap` or
+  `stale`. `gap`: lines after the position were removed by age (`retention.journal_days`).
+  `stale`: the position is not one of this database, as after a restore from a backup. In
+  both cases the reader compares its own state with the tables and starts from
+  `journal_now()`.
 
-A probe makes PostIMAP open connections to hosts a consumer names, so each one is bounded:
-every half has the deadline above, at most `probe.concurrency` probes run at once, and at
-most `probe.per_minute` start in any minute. A row beyond either limit waits as `pending`,
-and a row still pending when retention removes it was never run -- so a row that
-disappears without reaching `done` means "not tested", not "failed", and asking again
-later is the answer.
+### `journal_floors`
 
-None of this lets a consumer reach a host it could not reach already, since inserting an
-account names hosts too. What a probe adds is cheapness: an account retries with backoff,
-while a probe is one insert, which is what the rate bound is for. A probe is for a person
-setting up an account. Checking an existing account's health is `accounts.state` and
-`sync_state`, which cost the server nothing extra.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `account_id` | readable | read | Which account. |
+| `xid` | readable | read | Position of the last line cleared. |
+| `seq` | readable | read | Position of the last line cleared. |
 
-Available from service version `1.13.0`; the contract version is unchanged, since a new
-table and a new channel change nothing an existing consumer does.
-
-## Search
-
-`messages.search_vector` is a generated column over subject, sender, recipient and body
-text, each weighted separately:
+## Commands
 
 ```sql
-setweight(to_tsvector('simple', coalesce(left(subject, 2000), '')), 'A') ||
-setweight(to_tsvector('simple', coalesce(left(from_addr, 500), '')), 'B') ||
-setweight(to_tsvector('simple', coalesce(left(to_addrs::text, 1000), '')), 'C') ||
-setweight(to_tsvector('simple', coalesce(left(body_text, 200000), '')), 'D')
+SELECT pg_notify('postimap_commands', '{"v":2,"action":"sync","account_id":"1a3c..."}');
 ```
 
-Each field is NULL-coalesced, so a message with no body -- every `is_truncated` one, for
-instance -- is still searchable on its subject, sender and recipients rather than having
-the whole vector collapse to NULL. `'simple'` means no stemming -- deliberate, since a
-mixed-language mailbox (the common case) would otherwise have its non-English tokens
-corrupted by an English stemmer. A consumer wanting stemmed or semantic search builds it
-on top of `body_text`; that's out of scope here by design.
-
-The `left()` calls bound each field's own input, not what's stored: PostgreSQL caps a
-tsvector's internal representation at just under 1MB regardless of how it was built, and
-an unbounded `body_text` can exceed that and abort the insert outright. `to_addrs`'s bound
-(1000 characters, double `from_addr`'s) fits a handful of "Name <address>" recipients
-JSON-serialized with their surrounding punctuation; a message with far more recipients
-than that is searchable on the first several rather than losing the field entirely.
-`cc_addrs`/`bcc_addrs` are not included -- nothing reads them today. `body_text` itself is
-never truncated -- only the searchable prefix is -- so a message long enough to hit its
-bound is stored and readable in full, and searchable on everything up to the bound.
-
-The weight labels -- A for subject, B for sender, C for recipient, D for body, Postgres's
-own conventional letter-to-field mapping -- only affect `ts_rank()`/`ts_rank_cd()`;
-`@@` matching itself ignores them entirely. `ts_rank()`'s *default* weight array is
-`{D: 0.1, C: 0.2, B: 0.4, A: 1.0}` -- exactly the subject > sender > recipient > body
-priority order a mail search wants -- so an existing `ts_rank()` call that never named an
-explicit weight array starts ranking by that priority with no query change at all.
-Verified directly: a message with a term once in its subject now outranks one with the
-same term five times in its body, reversed from before the recipient/weight change.
-
-```sql
-SELECT id, subject FROM messages
-WHERE account_id = $1 AND search_vector @@ websearch_to_tsquery('simple', $2)
-ORDER BY ts_rank(search_vector, websearch_to_tsquery('simple', $2)) DESC;
-```
-
-This is a superset change from the column's previous shape (subject/sender/body only,
-unweighted), verified directly rather than assumed: every row that matched a
-subject/sender/body query under the old column still matches the identical query under
-the new one -- adding a fourth concatenated field can only add lexemes, never remove the
-ones already there -- and it additionally matches on recipient terms that had no route
-through this column before. A consumer built against the old shape keeps working,
-unchanged; it just also gains recipient matches and correctly-ordered results.
-`postimap_info.contract_version` stays at 1 for this change, the same as every other
-addition to this table (`022_dav_contract.ts`, the earlier `left()`-bounding migration):
-nothing an existing consumer already does can break.
-
-One limitation remains, deliberately: **`'simple'`, not stemmed.** Already covered above
--- correct for a mixed-language mailbox, where an English stemmer would corrupt
-non-English tokens rather than improve recall.
-
-### Trigram indexes
-
-`subject` and `from_addr` each have a partial GIN index (`WHERE expunged_at IS NULL`)
-built with `pg_trgm`'s `gin_trgm_ops`. Neither `to_addrs` nor `body_text` has one:
-recipient matching now goes through `search_vector` above, and body matching runs through
-it too -- measured against a consumer's actual query costs, matching a body substring or
-typo through `search_vector` (2-3 milliseconds) is thousands of times cheaper than the
-same match run as a trigram/ILIKE predicate over the whole table, so a well-built
-consumer query never runs an unbounded predicate against `body_text` at all. What these
-two exist for is the one shape that still can't go through `search_vector`: **a
-typo-tolerant fallback** -- word-similarity matching over `subject`/`from_addr`, run only
-when the primary full-text stage returns nothing. This is the one place a trigram
-predicate still runs against the *whole* table rather than an already-narrowed candidate
-set, so it's the one that actually needed index support.
-
-**The fallback needs the `<%`/`%>` operator form, not the bare `word_similarity()`
-function.** They compute the same thing -- `word_similarity(a, b) >= threshold` and `a <%
-b` (with `pg_trgm.word_similarity_threshold` set to that same `threshold`) are
-semantically equivalent -- but only the operator form is registered against
-`gin_trgm_ops` and can use the index; the function form, compared with `>=`, is an
-ordinary sequential scan regardless of what indexes exist. Confirmed directly: `subject %>
-'token'` and its commutator `'token' <% subject` (the planner rewrites the second into the
-first) both produced a Bitmap Index Scan on `idx_msg_trgm_subject`; `word_similarity(subject,
-'token') >= 0.6` against the identical data produced a Seq Scan. A consumer keeping the
-function-call form gets no benefit from these indexes at all -- silently, the same way an
-unindexable concatenated expression is silent.
-
-A per-column index only helps a query that names the real column. Matching against a
-concatenated expression built from a variable set of fields per request -- `coalesce(a,'')
-|| ' ' || coalesce(b,'')`, whatever fields a caller happens to toggle on -- has nothing to
-plan against no matter what indexes exist, because the expression itself isn't the same
-from one request to the next; there is no way to index every combination a caller might
-build. A consumer wanting these indexed needs one predicate per real column
-(`subject.op('%>')(token) OR from_addr.op('%>')(token) OR ...`), combined with `OR`/`AND`
-at the SQL level rather than concatenated first.
-
-These indexes are lossy for `ILIKE`: a GIN trigram match narrows the candidate rows, but
-Postgres still rechecks the real predicate against each candidate's actual (decompressed)
-column value before returning it. That recheck cost scales with the size of the candidate
-rows' text, not with how many of them there are -- for `subject`/`from_addr` this is
-bounded and cheap regardless, since neither is ever large the way `body_text` can be.
-
-Measured against a 14,000-message synthetic corpus, against an already-populated table
-(the realistic case -- this migration runs on a live mailbox, not an empty one): the
-recipient/weight redefinition of `search_vector` together with both trigram indexes took
-~72 seconds and added ~7MB to a ~146MB table, roughly 5% -- not the doubling a body
-trigram index risked. `idx_msg_search` itself stayed about the same size despite gaining
-a fourth field, since making it partial (excluding expunged rows) offsets most of what
-adding `to_addrs` would otherwise have added. A selective word-similarity query (a
-handful to a few hundred matches out of 14,000) went from a sequential scan to a
-millisecond-range Bitmap Index Scan once written in the indexable operator form.
+`sync` starts an incremental sync of that mail or DAV account at once.
 
 ## Threading
 
-`messages.thread_id` groups a conversation. It's assigned once, at insert: PostIMAP walks
-the message's `references` (closest ancestor first) then `in_reply_to`, looking each
-message-id up against `(account_id, message_id)`. A match joins that thread; no match
-starts a new one. If the references span two threads that were previously unrelated (this
-message is the first one connecting them), every message on the newer thread is remapped
-onto the older one, so the conversation converges onto a single `thread_id` even when mail
-arrives out of order.
-
-There's deliberately no subject-based fallback. References/In-Reply-To resolution is the
-high-value core of RFC 5256 threading at a fraction of the implementation cost; a consumer
-that needs the last few percent of edge cases RFC 5256's subject heuristics catch (mangled
-or missing References headers) builds that on top of `references`/`in_reply_to`, which
-stay available on every row.
-
-```sql
-SELECT id, subject, received_at FROM messages
-WHERE thread_id = (SELECT thread_id FROM messages WHERE id = $1)
-ORDER BY received_at;
-```
+`messages.thread_id` is assigned at insert. PostIMAP hashes the message's `references`
+(nearest first) and `in_reply_to` and looks each up against
+`(account_id, message_id_hash)`; a match joins that thread, none starts a new one, and a
+message connecting two threads moves the newer one onto the older. There is no fallback
+by subject. A thread id can occur in two accounts.
 
 ## Worked examples
 
-### Creating an account
+`$sealed(...)` and `$hash(...)` stand for a value the consumer sealed or hashed with the
+account's keys in the domain of the column.
 
 ```sql
-INSERT INTO accounts (name, imap_host, imap_port, imap_user, imap_password)
-VALUES (
-  'me@example.com',
-  'imap.example.com', 993, 'me@example.com',
-  '\x00' || convert_to('hunter2', 'UTF8')
-);
-```
+-- add an account
+INSERT INTO accounts (id, key_holder_id, name, connection) VALUES ($1, $2, $sealed(name), $sealed(connection));
+INSERT INTO account_keys (account_id, purpose, key_id, wrap_id, wrapped)
+VALUES ($1, 'seal', $key_id, $wrap_id_seal, $wrapped_seal), ($1, 'lookup', NULL, $wrap_id_lookup, $wrapped_lookup);
 
-PostIMAP picks this up via `postimap_events` (`type: "account", op: "insert"`) and starts
-syncing without a restart.
-
-### Flagging a message
-
-```sql
+-- mark read
 UPDATE messages SET is_seen = true WHERE id = $1;
-```
 
-That's the entire write. A trigger enqueues the `\Seen` STORE to IMAP; PostIMAP applies it
-and the row already reflects the new state, so there's nothing to poll for.
-
-### Moving a message
-
-```sql
+-- move; imap_uid IS NULL means the move has not landed yet
 UPDATE messages SET folder_id = $2, imap_uid = NULL WHERE id = $1;
-```
 
-Several writes to one message before the queue drains are applied in the order you made
-them, and a chain collapses to its net effect -- moving A to B and then to C sends one
-move from A to C. Moving a message and then deleting it deletes it; there is no state in
-which the intermediate hop has to have happened first. So a single transaction that moves
-a message and marks it read is fine, and so is a user clicking twice quickly.
-
-What is *not* offered is atomicity across such a batch. Each operation succeeds or fails
-against the server on its own, and there is no rollback -- IMAP has no transaction to map
-one onto. Treat each message's outcome as independent even when the SQL that expressed it
-was a single transaction, and read [When an outbound write fails](#when-an-outbound-write-fails)
-for how you learn which ones did not land.
-
-Setting `imap_uid` to `NULL` alongside the new `folder_id` is what makes this optimistic:
-the app doesn't need to know the target IMAP UID in advance (only PostIMAP learns it, after
-actually executing the IMAP MOVE), and `NULL` never collides with another pending move
-into the same folder under the `UNIQUE(folder_id, imap_uid)` constraint -- no sentinel
-values needed. `imap_uid IS NULL` doubles as "this move hasn't completed yet." PostIMAP
-writes the real UID back once the MOVE succeeds, which is reported as a `message`/`update`
-event with `changed: ["imap_uid"]`, `origin: "sync"`.
-
-**Moving into a folder that already holds the message.** A server that files mail under labels
-(Gmail) answers such a move with the UID the message already has there, and the mirror already
-holds a row for that UID. The row you moved is then a duplicate: PostIMAP sets its `expunged_at`
-(a `message`/`update` event with `origin: "sync"`) and leaves the existing row as the one
-message in the destination. Queries that filter on `expunged_at IS NULL` need nothing more.
-A row left in a folder with `imap_uid IS NULL` and no queued operation is settled the same way
-on that folder's next sync: it takes the UID of its message in the folder, or is expunged when
-another row already has it.
-
-A move event carries both ends -- `folder_id` is the destination and `old_folder_id` the
-folder it left -- so a consumer can react to a message leaving a folder without keeping its
-own copy of where every message used to be.
-
-That covers moves made through this contract. A move performed in another mail client is a
-different shape: IMAP gives the message a new UID in the destination and expunges it from
-the source, and since a row is identified by `(folder_id, imap_uid)`, PostIMAP mirrors that
-faithfully as an `expunged_at` update in the source folder plus an insert in the
-destination, both `origin: "sync"`. There is no `folder_id` change and so no
-`old_folder_id`. A consumer that needs to treat those as moves can correlate on
-`message_id`, which is preserved across the pair -- deliberately left to the consumer,
-since deciding whether two rows are "the same message" across folders is the cross-folder
-dedup this contract does not do (see the README's non-goals).
-
-### Deleting a message
-
-```sql
+-- delete
 UPDATE messages SET expunged_at = now() WHERE id = $1;
+
+-- set the keywords
+UPDATE messages SET keywords = $sealed(["Reise"]), keywords_hashes = ARRAY[$hash("Reise")] WHERE id = $1;
+
+-- find a message by its Message-ID
+SELECT id FROM messages WHERE account_id = $1 AND message_id_hash = $hash("<id@host>");
+
+-- create a folder
+INSERT INTO folders (account_id, imap_name, imap_name_hash) VALUES ($1, $sealed("Archive/2026"), $hash("Archive/2026"))
+RETURNING id;
+
+-- send
+INSERT INTO outbox (id, account_id, kind, draft) VALUES ($1, $2, 'send', $sealed(draft));
+INSERT INTO outbox_attachments (outbox_id, meta, data) VALUES ($1, $sealed(meta), $sealed(bytes));
+
+-- put a message back onto the server as it was
+INSERT INTO outbox (account_id, kind, raw_source, target_folder_id, internal_date, draft)
+VALUES ($1, 'append', $sealed(bytes), $2, $3, $sealed({"flags": ["\\Seen"]}));
 ```
 
-Enqueues an IMAP EXPUNGE. The row survives in PG (for audit/undo) with `expunged_at` set;
-it drops out of `folders.total_count`/`unread_count` immediately.
-
-### Creating a folder
-
-```sql
-INSERT INTO folders (account_id, imap_name) VALUES ($1, 'Archive/2026');
-```
-
-Enqueues an IMAP `CREATE`. IMAP has no parent-folder concept -- the hierarchy is encoded in
-the name using a separator the server chooses, so build the full path yourself. Read the
-separator off any existing folder of that account:
-
-```sql
-SELECT separator FROM folders WHERE account_id = $1 AND separator IS NOT NULL LIMIT 1;
-```
-
-The row exists in PG the moment you insert it, before the mailbox exists on the server.
-Reconciliation knows not to tombstone it during that window. `separator`, `uidvalidity` and
-the rest are filled in by the first sync after the mailbox is created.
-
-`id` is assigned by the database -- it carries no `INSERT` grant, so read it back with
-`RETURNING id` rather than choosing it. If the mailbox turns out to be impossible to create,
-the queued request eventually dead-letters, you get a `sync_error` event, and the row is
-tombstoned on the next reconciliation instead of staying live forever.
-
-Creating a name that already exists on the server succeeds rather than failing: the row is
-a request for a mailbox to exist under that name, not for a command to have run.
-
-### Deleting a folder
-
-```sql
-UPDATE folders SET deleted_at = now() WHERE id = $1;
-```
-
-Enqueues an IMAP `DELETE`, **which destroys every message in that folder on the server**.
-This is not a soft delete on the server side and there is no undo.
-
-Once the server confirms the deletion, every message in that folder gets `expunged_at` set,
-in the same transaction. So `expunged_at IS NULL` stays the one honest answer to "does this
-mail still exist" -- there is no second condition to remember and no window in which a
-normal query returns mail that is already gone. Those rows then age out under
-`retention.purge_expunged_after_days` like any other expunged message.
-
-Per-message events are suppressed for that write, the same way an initial backfill
-suppresses them: the folder event already says what happened, and a large mailbox would
-otherwise put one notification per message on the channel at once. React to the folder
-event and re-query if you track messages individually.
-
-A delete the server *refuses* leaves the messages untouched -- the mail is still there, and
-reporting it gone would be a lie a user could disprove by opening another mail client.
-Deleting `INBOX` is one such refusal: it dead-letters immediately with a `sync_error` event
-rather than retrying until the attempts run out.
-
-Clearing `deleted_at` back to `NULL` does not recreate the folder. Nothing is enqueued, and
-the next reconciliation tombstones the row again because the mailbox is genuinely absent
-from the server. To get the folder back, insert a new row.
-
-### Sending mail
-
-```sql
-INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text)
-VALUES ($1, 'send', '["them@example.com"]', 'Hello', 'Hi there.');
-```
-
-`status` starts `pending` and transitions to `sent`, `failed` (retrying), or `dead`
-(retries exhausted); watch for the `outbox`/`update` event with `changed: ["status"]`.
-`accounts.smtp_host`/`smtp_port`/`smtp_user`/`smtp_password` must be set for `kind =
-'send'` -- an account with only IMAP configured can still receive drafts, but a `send`
-row on it dead-letters immediately with a clear `error`. So does a `send` where any entry of
-`to_addrs`, `cc_addrs` or `bcc_addrs` is not a readable address (`a@b@example.com`, a bare
-name): it goes to none of the recipients rather than to only some of them.
-
-Attach a file by inserting into `outbox_attachments` before the row is picked up:
-
-```sql
-INSERT INTO outbox (id, account_id, kind, to_addrs, subject, body_text)
-VALUES ($1, $2, 'send', '["them@example.com"]', 'Invoice attached', 'See attached.');
-
-INSERT INTO outbox_attachments (outbox_id, filename, content_type, data)
-VALUES ($1, 'invoice.pdf', 'application/pdf', $3);
-```
-
-Embed an image inline instead, referenced from `body_html` by its content id:
-
-```sql
-INSERT INTO outbox (id, account_id, kind, to_addrs, subject, body_html)
-VALUES ($1, $2, 'send', '["them@example.com"]', 'Photo',
-  '<p>See below.</p><img src="cid:photo1">');
-
-INSERT INTO outbox_attachments (outbox_id, filename, content_type, data, content_id)
-VALUES ($1, 'photo.jpg', 'image/jpeg', $3, 'photo1');
-```
-
-### Saving a draft
-
-```sql
-INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text)
-VALUES ($1, 'draft', '["them@example.com"]', 'Draft subject', 'Still writing this...');
-```
-
-Identical shape to a send, `kind = 'draft'` instead. No SMTP send happens; PostIMAP
-appends straight to the folder with `special_use = 'drafts'`. `status` still transitions
-to `sent` on success -- read it as "PostIMAP finished processing this row" rather than
-literally "sent", and use `updated_at` (not `sent_at`, which stays `NULL` for a draft) to
-know when.
-
-### Editing a draft
-
-An appended draft is an ordinary message, and `outbox` has no update path -- a row that has
-already been turned into bytes on a server cannot be edited by changing the row that
-produced it. So an edit is a new draft that names the one it replaces:
-
-```sql
-INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text, replaces_message_id)
-VALUES ($1, 'draft', '["them@example.com"]', 'Draft subject', 'Now finished.', $2);
-```
-
-`$2` is the `messages.id` of the previous version -- find it by matching
-`messages.message_id` against the earlier row's `sent_message_id`, which is the composed
-Message-ID of the copy that was appended.
-
-PostIMAP appends the replacement **first** and removes the superseded message afterwards,
-so an interruption between the two costs a duplicate the user can delete rather than the
-text they were writing. The removal is an ordinary `delete` on the outbound queue: same
-retries, same dead-lettering, and the same `sync_notifications` row if the server refuses,
-so a failed removal is reported exactly like any other failed write.
-
-Consequences worth designing for: the superseded message gets `expunged_at` set the moment
-the replacement lands, before the server has confirmed anything, and both messages exist in
-the Drafts folder for the width of that gap. Render the compose window from your own state
-rather than from the mailbox and neither matters.
-
-`replaces_message_id` is equally valid on `kind = 'send'` -- sending a composed draft
-should leave no draft behind, and that is the same intent with a different destination. A
-value naming a message in another account, or one already expunged, is ignored rather than
-being an error.
-
-### Appending a message
-
-For putting a message a consumer kept only in its own storage back onto the server exactly
-as it was -- the original Message-ID, DKIM signature, MIME structure and date intact,
-which recomposing it through `send`/`draft` cannot preserve:
-
-```sql
-INSERT INTO outbox (account_id, kind, raw_source, target_folder_id, flags, internal_date)
-VALUES ($1, 'append', $2, $3, ARRAY['\Seen','Restored'], '2024-01-01T00:00:00Z');
-```
-
-`$2` is the full RFC822 bytes, `$3` a `folders.id` the message should land in. Nothing is
-composed and nothing is sent: `raw_source` is APPENDed as given, `flags` and
-`internal_date` are the APPEND command's own optional arguments, and `status` still
-transitions `pending -> processing -> sent` on success -- read `sent` the same way as for
-a draft, "PostIMAP finished processing this row", not literally "sent"; `sent_at` stays
-`NULL` for the same reason. `sent_message_id` is read directly out of `raw_source`'s own
-`Message-ID` header rather than generated, so it names the message's real identity rather
-than a new one PostIMAP invented.
-
-A `target_folder_id` that no longer exists, or a row with no `raw_source`, dead-letters
-with a clear `error` and a `sync_notifications` row whose `action` is `'append'` -- the
-same visible failure a missing Sent/Drafts folder gives `send`/`draft`. Never removes
-anything and never opens an SMTP connection: appending a message that already exists
-elsewhere is exactly as safe to retry as any other outbound write, and a server-side
-duplicate left behind by a partial retry is something the user can see and delete, the
-same as any other over-cautious retry across this contract.
-
-Available from service version `1.11.0`; the contract version is unchanged, since this is
-new insert-only columns and a new `kind` value, and neither changes what any existing write
-does.
-
-### Replying, threaded
-
-```sql
-INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text, in_reply_to, "references")
-VALUES ($1, 'send', '["them@example.com"]', 'Re: Hello', 'Replying now.',
-  $2, ARRAY[$2]::text[]);
-```
-
-`$2` is the original message's `message_id`. The composed reply carries that
-In-Reply-To/References pair, so once the Sent copy syncs back in it resolves onto the
-same `thread_id` as the message it replies to -- no separate bookkeeping needed.
+- Several writes to one message before the queue drains are applied in order and collapse
+  to their net effect. A batch is not atomic: each operation succeeds or fails against the
+  server by itself, and each failure gets its own `sync_notifications` row.
+- A move made in another mail client arrives as an expunge in the source folder and an
+  insert in the destination with the same `msg_key`.
+- An outbound write that fails for good leaves the consumer's value in the row until
+  PostIMAP has put the mirror right (`reverted_at`).
 
 ## Calendars and contacts
 
-CalDAV calendars and CardDAV address books are mirrored the same way mailboxes are: a
-separate set of tables, the same writer-GUC loop guard, the same column-level grants, the
-same `postimap_events` channel. Nothing here touches `accounts`, `folders` or `messages` --
-a DAV account is its own row in its own table, and a deployment that has no calendars never
-sees any of it.
-
-Available from service version `1.6.0`; the contract version is unchanged, since every
-table and grant below is new.
-
-The unit of sync is the whole resource. `dav_objects.data` is the verbatim iCalendar or
-vCard body the server holds -- a consumer reads it, edits it, writes it back as a whole.
-The parsed columns next to it (`summary`, `dtstart`, `attendees`, `emails`, ...) are
-PostIMAP's reading of that body for indexing and listing, never an alternative way to write
-it. Recurrence is not expanded: one row per UID holds the master plus its `RECURRENCE-ID`
-exceptions exactly as the server stores them, and `is_recurring`/`has_exceptions` say when
-a consumer has to expand for a date range itself.
+CalDAV calendars and CardDAV address books are mirrored the same way, in their own tables.
+The unit is the whole resource: `dav_objects.data` is the iCalendar or vCard text the
+server holds, read, edited and written back as a whole. Recurrence is not expanded.
 
 ### `dav_accounts`
 
-| column | writable | notes |
-|---|---|---|
-| `id` | insert | UUID, generated if omitted |
-| `name` | insert, update | unique display name |
-| `url` | insert | the discovery URL, e.g. `https://cloud.example.org/remote.php/dav/`. PostIMAP resolves the principal and the two homes from it |
-| `username` | insert | |
-| `password` | insert, update | same format as [Credentials](#credentials): a consumer writes `0x00`, PostIMAP rewrites to `0x01` at account start |
-| `is_active` | insert, update | `false` pauses sync without deleting the account |
-| `state`, `state_error`, `error_count` | read-only | `created` \| `syncing` \| `active` \| `error` \| `disabled`. `error` retries with backoff exactly as `accounts.state` does; `error_count` climbs per failure and resets to 0 on `active` |
-| `principal_url`, `calendar_home_url`, `addressbook_home_url` | read-only | discovered at account start. A server offering only calendars leaves the address-book home NULL, and vice versa |
-| `last_polled_at` | read-only | the end of the last completed poll |
-| `created_at`, `updated_at` | read-only | |
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `key_holder_id` | readable | insert | Whose keys open this account. |
+| `name` | sealed | insert, update | The name the person gave the account. `dav_account.name`, text |
+| `connection` | sealed | insert, update | Server address, user name and password. `dav_account.connection`, json |
+| `is_active` | readable | insert, update | Whether the account is being synced or was paused. |
+| `state` | readable | read | Whether the account is syncing, waiting for its person to unlock, or failing. |
+| `state_error` | sealed | read | The server's or the service's own error message, in full. `dav_account.state_error`, text |
+| `state_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `error_count` | readable | read | How many attempts in a row have failed. |
+| `discovered` | sealed | read | The addresses on the server where this person's calendars and address books are. `dav_account.discovered`, json |
+| `has_calendars` | readable | read | Whether the server offers calendars. |
+| `has_addressbooks` | readable | read | Whether the server offers address books. |
+| `last_polled_at` | readable | read | When the server was last asked for changes. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-Inserting a row is how you add an account; PostIMAP sees the `dav_account`/`insert` event
-and starts it. `DELETE FROM dav_accounts WHERE id = $1` removes the mirror and every row
-under it -- nothing is removed from the server.
+The consumer may delete rows.
 
-There is no push protocol in use. Each active account polls its two homes every
-`dav.poll_seconds` (two `PROPFIND`s, cheap on every server tested), and only collections
-whose `sync-token` or `getctag` moved are read further. `postimap_commands` `sync` wakes an
-account early, the same command as for mail.
+`connection` is `{"url", "username", "password"}`; `url` is where discovery starts.
+`discovered` is `{"principal_url", "calendar_home_url", "addressbook_home_url"}`. Each
+account polls every `dav.poll_seconds`; the `sync` command wakes it early.
 
 ### `dav_collections`
 
-One row per calendar or address book.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | insert | Which account it belongs to. |
+| `kind` | readable | insert | Calendar or address book. |
+| `href` | sealed | read | Its address on the server. `dav_collection.href`, text |
+| `href_hash` | hash | read | Of href, `dav_collection.href`. Shows only whether two rows of one account hold the same address on the server; the value itself cannot be worked out from it. |
+| `slug` | sealed | insert | The last part of its address, chosen when it was created. `dav_collection.slug`, text |
+| `display_name` | sealed | insert, update | Its name. `dav_collection.display_name`, text |
+| `color` | readable | insert, update | The colour it is drawn in. |
+| `description` | sealed | insert, update | Its description. `dav_collection.description`, text |
+| `supported_components` | readable | read | Whether it holds events, tasks or journal entries. |
+| `read_only` | readable | read | Whether the server allows changes. |
+| `sync_tier` | readable | read | Which of three methods the server allows for fetching changes. |
+| `sync_token` | readable | read | A marker the server hands out to say what has changed since. Servers make it up. |
+| `ctag` | readable | read | A marker the server changes whenever anything in the calendar or address book changes. |
+| `initial_sync_done` | readable | read | Whether its first full copy has finished. |
+| `backfill_total` | readable | read | How many entries it held when its first copy started. |
+| `total_count` | readable | read | How many entries it holds. |
+| `last_synced_at` | readable | read | When it was last compared with the server. |
+| `last_full_reconcile_at` | readable | read | When it was last compared entry by entry. |
+| `sync_error` | sealed | read | The server's or the service's own error message, in full. `dav_collection.sync_error`, text |
+| `sync_error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `deleted_at` | readable | update | When it was removed. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-| column | writable | notes |
-|---|---|---|
-| `id` | insert | UUID, generated if omitted |
-| `account_id`, `kind` | insert | `kind` is `calendar` or `addressbook` |
-| `slug` | insert | the last path segment the collection gets on the server: `<home>/<slug>/`. Set it once, when creating |
-| `display_name`, `color`, `description` | insert, update | the server's own properties (`displayname`, `calendar-color`, `calendar-description`/`addressbook-description`), sent with `PROPPATCH` and refreshed from the server on every cycle. Unlike `folders.display_name`, this is not a local label |
-| `href` | read-only | the collection's URL on the server. NULL on a row you inserted until the create has landed |
-| `supported_components` | read-only | what the server accepts in this calendar, e.g. `{VEVENT}` or `{VEVENT,VTODO,VJOURNAL}`. NULL for an address book |
-| `read_only` | read-only | the server's `current-user-privilege-set` grants no write. A write to an object in such a collection is refused by the server and dead-letters |
-| `sync_tier`, `sync_token`, `ctag` | read-only | how PostIMAP detects change on this collection: `sync` (RFC 6578 token), `ctag`, or `full` (etag diff). Chosen per collection, since one server can offer different tiers on different collections |
-| `initial_sync_done`, `backfill_total`, `total_count` | read-only | the same first-sync progress reading as on `folders` -- see [Watching an initial sync](#watching-an-initial-sync) |
-| `last_synced_at`, `last_full_reconcile_at`, `sync_error` | read-only | `sync_error` is per collection: one collection the server refuses does not stop the others |
-| `deleted_at` | update | set it to delete the collection on the server. PostIMAP also sets it when a collection disappears from the server, and clears it if it reappears |
-| `created_at`, `updated_at` | read-only | |
-
-Deleting a collection destroys every object in it on the server; PostIMAP tombstones the
-mirrored rows in the same transaction that records the server's confirmation. No `DELETE`
-on the table, no re-parenting, no rename of `slug` -- a collection's URL is fixed once it
-exists.
-
-`sync-token` is a stronger signal than `ctag`, but not a perfect one: a server restored
-from backup, or a calendar recreated under the same URL, can hand back a token the server
-accepts without reporting the changes it implies. Every `dav.full_reconcile_seconds`
-PostIMAP runs the etag diff on every collection regardless of tier, which is what
-`last_full_reconcile_at` records.
+Inserting a row creates the calendar or address book at `<home>/<slug>/`; `href` is NULL
+until it exists. `display_name`, `color` and `description` are the server's own
+properties, sent with `PROPPATCH`. Setting `deleted_at` destroys the collection with every
+object in it. No row delete, no re-parenting, no change of `slug`.
 
 ### `dav_objects`
 
-One row per resource: an event, task or journal entry (`VCALENDAR`), or a contact (`VCARD`).
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | insert | A random id. It names the row and says nothing about what is in it. |
+| `account_id` | readable | insert | Which account it belongs to. |
+| `collection_id` | readable | insert, update | Which calendar or address book it is in. |
+| `kind` | readable | read | Calendar entry or contact. |
+| `href` | sealed | read | Its address on the server. `dav_object.href`, text |
+| `href_hash` | hash | read | Of href, `dav_object.href`. Shows only whether two rows of one account hold the same address on the server; the value itself cannot be worked out from it. |
+| `etag` | readable | read | A marker the server changes whenever the entry changes. Empty while a change is on its way to the server. |
+| `data` | sealed | insert, update | The whole event or contact, as the server holds it. `dav_object.data`, text |
+| `data_digest` | digest | insert, update | Of data, `dav_object.data`. Shows only whether an entry's content changed, so that saving the same content again does nothing. |
+| `uid_hash` | hash | read | Of the UID inside data, `dav_object.uid`. Shows only whether two rows of one account are the same event or contact; an invitation is matched to its event by it. |
+| `envelope` | sealed | read | What a list shows: title or name, time zone, organizer, guests, e-mail addresses. `dav_object.envelope`, json |
+| `component` | readable | read | Event, task, journal entry or contact. |
+| `dtstart` | readable | read | When an event starts. The calendar asks the database for a week or a month. |
+| `dtend` | readable | read | When an event ends. |
+| `all_day` | readable | read | Whether the event lasts whole days. |
+| `is_recurring` | readable | read | Whether the event repeats. |
+| `has_exceptions` | readable | read | Whether single dates of a repeating event were changed. |
+| `is_group` | readable | read | Whether a contact is a group of contacts. |
+| `status` | readable | read | Whether an event is confirmed, tentative or cancelled. |
+| `sequence` | readable | read | How often the organizer has changed the event. |
+| `last_modified` | readable | read | When the entry was last changed, as it says itself. |
+| `size_bytes` | readable | read | How large the entry is. |
+| `deleted_at` | readable | update | When it was removed. |
+| `created_at` | readable | read | When the row was written. |
+| `updated_at` | readable | read | When the row last changed. |
 
-| column | writable | notes |
-|---|---|---|
-| `id` | insert | UUID, generated if omitted |
-| `account_id` | insert | |
-| `collection_id` | insert, update | changing it is a move -- see [Moving an object](#moving-an-object) |
-| `data` | insert, update | the whole iCalendar or vCard resource, verbatim |
-| `href` | read-only | the resource's URL. NULL on a row you inserted until it has been created on the server; PostIMAP names it `<uid>.ics` / `<uid>.vcf` from the parsed UID |
-| `etag` | read-only | the server's entity tag. **NULL means a create or a move is pending** -- the row is not yet where it says it is |
-| `kind` | read-only | derived from the collection on insert |
-| `uid`, `component`, `summary`, `dtstart`, `dtend`, `dtstart_tz`, `all_day`, `is_recurring`, `has_exceptions`, `status`, `sequence`, `organizer`, `attendees`, `emails`, `last_modified`, `size_bytes` | read-only | parsed from `data` by PostIMAP. `component` is `VEVENT`, `VTODO`, `VJOURNAL` or `VCARD`; `summary` holds a vCard's `FN`; `attendees` is `[{email, cn, partstat, role, rsvp}]`; `emails` is a vCard's addresses, indexed for lookup |
-| `deleted_at` | update | set to delete the resource on the server -- see below |
-| `created_at`, `updated_at` | read-only | |
-
-The parsed columns are written when PostIMAP mirrors the resource, and again after every
-write of yours lands. So on a row you just inserted they are NULL until the outbound
-processor claims it -- milliseconds, since the insert wakes it -- and a UI renders a
-just-created event from its own state, the way a composer does for mail.
-
-**One resource per UID per collection.** Servers enforce it and so does the partial unique
-index on `(collection_id, uid)`. Inserting a second row with a UID the collection already
-holds is refused by the server (`412` on the conditional create) and dead-letters: the row
-is tombstoned, a `dav_notifications` row says why. To change an existing event, update its
-row; to find it, the `(account_id, uid)` index is there for exactly that.
-
-**Do not store `METHOD`.** An invitation lifted out of an email carries `METHOD:REQUEST`,
-and a calendar object stored on a server must not: Nextcloud refuses it with `415`, which
-arrives as a dead-lettered `put`. Radicale accepts it silently, so a test against Radicale
-alone does not catch this.
-
-**A server with its own scheduling engine sends mail for what you store.** With the account's
-email configured on the server, Nextcloud emails invitations for an object where the user is
-`ORGANIZER` with attendees, and cancellations on delete -- unless the `ATTENDEE` lines carry
-`SCHEDULE-AGENT=CLIENT`, which the server stores and honours. A consumer that sends its own
-iTIP messages writes that parameter so the server is never a second sender.
+- `envelope` is `{"uid", "summary", "tz", "organizer", "attendees", "emails"}`: `summary` is an
+  event's title or a contact's formatted name, `tz` the time zone name of `DTSTART`,
+  `attendees` a list of `{"email", "cn", "partstat", "role", "rsvp"}`, `emails` a contact's
+  addresses. PostIMAP writes it, with the readable columns beside it, when it mirrors the
+  resource and again after a consumer's write has landed.
+- A consumer inserts `data` with `data_digest`, updates them together, changes
+  `collection_id` to move, and sets `deleted_at` to delete.
+- **`etag IS NULL` means a create or a move is pending.**
+- One resource per UID per collection. To find an event by its UID, hash the UID in the
+  domain `dav_object.uid` and look up `(account_id, uid_hash)`.
+- Every `PUT` and `DELETE` is conditional on the stored `etag`. If the server holds a newer
+  version it wins: PostIMAP reads the server's copy over the row and writes a
+  `dav_notifications` row with `reverted_at` set.
+- Do not store `METHOD`. A consumer that sends its own invitations writes
+  `SCHEDULE-AGENT=CLIENT` on the `ATTENDEE` lines, or a server with a scheduling engine
+  mails the guests as well.
 
 ### `dav_notifications`
 
-The DAV counterpart of [`sync_notifications`](#sync_notifications): one row per write that
-gave up permanently, or that the server refused because it held a newer version.
-
-| column | writable | notes |
-|---|---|---|
-| `acknowledged_at` | update | the only writable column |
-| `action` | read-only | `put`, `move`, `delete`, `mkcol`, `proppatch`, `rmcol` |
-| `collection_id`, `object_id` | read-only | what the operation was about. Nullable, set to NULL if the row they name is purged |
-| `error` | read-only | the server's message, or PostIMAP's reason |
-| `detail` | read-only | what was attempted (the queue entry's payload) and how many attempts it took |
-| `reverted_at` | read-only | set once the row has been put back to the server's truth -- a `put` or `delete` the server refused with `412` re-reads the server's copy over the row (un-tombstoning it, for a delete), and a move whose source had vanished tombstones the row. NULL means the consumer's value may still be in the column |
-| `created_at` | read-only | |
-
-It is a separate table rather than a widening of `sync_notifications` because that table's
-`account_id` is `NOT NULL` and references `accounts` -- a DAV account is a different row in
-a different table, and every consumer already models `sync_notifications` with that column
-required. A notification centre reads both tables; the partial index on
-`(account_id, created_at DESC) WHERE acknowledged_at IS NULL` exists here too, and retention
-is keyed on `acknowledged_at` in the same way, so an unacknowledged row is never removed by
-age.
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | read | A running number. |
+| `account_id` | readable | read | Which account. |
+| `collection_id` | readable | read | Which calendar or address book. |
+| `object_id` | readable | read | Which entry. |
+| `error` | sealed | read | The server's or the service's own error message, in full. `dav_notification.error`, text |
+| `detail` | sealed | read | What was attempted. `dav_notification.detail`, json |
+| `action` | readable | read | What could not be done: mark, move, delete, send, save a draft. |
+| `error_class` | readable | read | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `acknowledged_at` | readable | update | When the person dismissed the notice. |
+| `reverted_at` | readable | read | When the local copy was put back to what the server holds. |
+| `created_at` | readable | read | When the row was written. |
 
 ### `dav_sync_queue`
 
-Internal, no grants, schema not stable across releases -- the same standing as
-[`sync_queue`](#sync_queue).
+| column | form | consumer | holds |
+|---|---|---|---|
+| `id` | readable | none | A running number. |
+| `account_id` | readable | none | Which account. |
+| `collection_id` | readable | none | Which calendar or address book. |
+| `object_id` | readable | none | Which entry. |
+| `action` | readable | none | What is to be done: save, move, delete, create or delete a calendar, rename it. |
+| `payload` | readable | none | What the action needs: ids, the server's change markers, a colour. Names and addresses are in it only in their encrypted form. |
+| `error` | sealed | none | The server's or the service's own error message, in full. `dav_sync_queue.error`, text |
+| `status` | readable | none | Whether the work is waiting, running, done or given up. |
+| `attempts` | readable | none | How often it was tried. |
+| `max_attempts` | readable | none | How often it may be tried. |
+| `error_class` | readable | none | The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message. |
+| `created_at` | readable | none | When the row was written. |
+| `processed_at` | readable | none | When it was done. |
+| `next_retry_at` | readable | none | When it is tried next. |
 
-### Events
-
-The same `postimap_events` channel, with four more `type` values. A consumer that only
-handles mail filters them out by `type` exactly as it does everything else.
-
-| `type` | `op` | fields beyond the common ones |
-|---|---|---|
-| `dav_account` | `insert`, `update`, `delete` | `changed` ⊂ `is_active`, `state`, `name` |
-| `dav_collection` | `insert`, `update`, `delete`, `sync_complete` | `collection_id`; `changed` ⊂ `display_name`, `color`, `deleted_at`, `sync_error`, `read_only`, `backfill_total` |
-| `dav_object` | `insert`, `update`, `delete` | `collection_id`; `old_collection_id` on a move, `null` otherwise; `changed` ⊂ `data`, `collection_id`, `deleted_at`, `etag`, `summary`, `dtstart`, `dtend`, `status` |
-| `dav_notification` | `insert` | `collection_id`, `action`; `id` is the `dav_notifications.id`, as a number |
-
-**`account_id` carries the `dav_accounts.id`** for all four. A consumer filtering the
-channel by mail account id never matches one of these, which is the intended outcome for a
-consumer that has not opted in.
-
-Backfill suppression applies unchanged: while a collection's first sync runs, no
-per-object events fire, and one `dav_collection`/`sync_complete` with `"backfill": true`
-fires when it finishes. `backfill_total` being written is the "now working on this
-collection, it holds N" signal, as on folders; `total_count` advances per object and is
-polled.
-
-`sync_token`, `ctag`, `last_synced_at` and the other per-cycle bookkeeping never fire an
-event.
-
-### Pending writes and conflicts
-
-A write is accepted by the database at once and reaches the server on the next wake of the
-outbound processor. While it is in flight, PostIMAP's own reconciliation leaves the affected
-resource alone -- a queued move would otherwise be re-imported at its source and tombstoned
-at its destination, and a queued edit overwritten -- so the row keeps saying what you wrote
-until the server has answered.
-
-Every `PUT` and `DELETE` is conditional on the etag the row held. If the server has a newer
-version, it answers `412`, and **the server wins**: PostIMAP re-reads the server's copy over
-the row (an ordinary `origin: "sync"` update, the same as someone editing the event in
-another client), writes a `dav_notifications` row with `reverted_at` set, and your version
-is gone. A delete refused this way un-tombstones the row with the server's copy. A move
-whose source the server no longer holds tombstones the row and says so. Retries with backoff
-and dead-lettering after `sync.max_retry_attempts` are as on the mail side; a dead-lettered
-create tombstones its row, since nothing exists on the server to reconcile it against.
-
-Several writes to one object before the queue drains are applied in the order they were
-made -- insert then move, edit then move, two moves -- and each ends where the last write
-said.
-
-### Creating a DAV account
+Internal, as [`sync_queue`](#sync_queue) is.
 
 ```sql
-INSERT INTO dav_accounts (name, url, username, password)
-VALUES ('Nextcloud', 'https://cloud.example.org/remote.php/dav/', 'alice',
-        '\x00' || convert_to('an-app-password', 'UTF8'));
-```
-
-Discovery, then a backfill of every collection, then `state = 'active'`. Watching it is the
-same query as for folders:
-
-```sql
-SELECT slug, kind, total_count, backfill_total, initial_sync_done
-FROM dav_collections
-WHERE account_id = $1 AND deleted_at IS NULL
-ORDER BY initial_sync_done, kind, slug;
-```
-
-### Creating a calendar
-
-```sql
+INSERT INTO dav_accounts (id, key_holder_id, name, connection) VALUES ($1, $2, $sealed(name), $sealed(connection));
 INSERT INTO dav_collections (account_id, kind, slug, display_name, color)
-VALUES ($1, 'calendar', 'work', 'Work', '#0082C9FF');
-```
-
-PostIMAP issues `MKCALENDAR <calendar_home_url>/work/` (extended `MKCOL` for an address
-book) and writes `href` back; a collection that already exists at that URL is adopted rather
-than failing. Until `href` is set the row is not on the server, and objects inserted into it
-wait in the queue behind it.
-
-### Creating an event
-
-```sql
-INSERT INTO dav_objects (account_id, collection_id, data)
-VALUES ($1, $2, 'BEGIN:VCALENDAR' || E'\r\n' || 'VERSION:2.0' || E'\r\n' || ...);
-```
-
-`href` becomes `<uid>.ics` from the body's `UID`, `etag` the server's tag once the `PUT`
-lands, and the parsed columns fill in. A contact is the same insert into an address book,
-with a `VCARD` body.
-
-### Editing an object
-
-```sql
-UPDATE dav_objects SET data = $2 WHERE id = $1;
-```
-
-The whole resource, conditional on the etag the row holds.
-
-### Moving an object
-
-```sql
+VALUES ($1, 'calendar', $sealed("work"), $sealed("Work"), '#0082C9FF');
+INSERT INTO dav_objects (account_id, collection_id, data, data_digest) VALUES ($1, $2, $sealed(ics), $digest(ics));
+UPDATE dav_objects SET data = $sealed(ics), data_digest = $digest(ics) WHERE id = $1;
 UPDATE dav_objects SET collection_id = $2 WHERE id = $1;
-```
-
-One statement. `etag` goes NULL until the server's `MOVE` has landed, then `href` points
-into the new collection and `etag` is set again. `etag IS NULL` is therefore the pending
-predicate, as `imap_uid IS NULL` is for a message.
-
-### Deleting an object
-
-```sql
 UPDATE dav_objects SET deleted_at = now() WHERE id = $1;
 ```
 
-Soft delete; the row survives until retention removes it
-(`retention.purge_dav_objects_after_days`). Nextcloud moves the resource to its trash bin
-rather than destroying it, and reports the href as gone all the same.
+## Removing an account or a person
 
-### Deleting a calendar
-
-```sql
-UPDATE dav_collections SET deleted_at = now() WHERE id = $1;
-```
-
-Irreversible on the server and takes every object with it. Confirm it with the count first:
-`total_count` is the number that will be destroyed.
+- An account: `DELETE FROM accounts` or `DELETE FROM dav_accounts`. Its folders, messages,
+  attachments, queues, notifications, keys and journal lines go with it.
+- A person: delete their accounts, then `DELETE FROM key_holders`. A key holder that still
+  has an account cannot be deleted.
