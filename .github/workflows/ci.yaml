@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # The keeper suite builds its image from this branch of the public
+  # frederikberg/mail-verdict repository; the branch becomes a release tag
+  # once the keeper is released.
+  KEEPER_BRANCH: v11
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -100,6 +106,46 @@ jobs:
           POSTIMAP_IMAP_TLS_REJECT_UNAUTHORIZED: 'false'
 
   e2e:
+    name: E2E tests (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+      - run: npm ci
+      - name: Pre-pull container images
+        run: |
+          docker pull postgres:18-alpine &
+          docker pull dovecot/dovecot:2.4.5 &
+          docker pull axllent/mailpit:v1.28.3 &
+          docker pull tomsquest/docker-radicale:3.7.6.0 &
+          wait
+      # Files are dealt round-robin in size order, largest first, so every shard
+      # gets a similar mix. Files within the project run serially, so the file
+      # list is the unit of sharding.
+      - name: E2E tests (shard ${{ matrix.shard }}/4)
+        run: |
+          shopt -s globstar
+          # ls -S sorts by size, which is the dealing order
+          # shellcheck disable=SC2012
+          files=$(ls -S tests/e2e/**/*.test.ts | awk 'NR % 4 == ${{ matrix.shard }} % 4')
+          [ -n "$files" ] || exit 0
+          # word splitting is intended: one argument per file
+          # shellcheck disable=SC2086
+          npm run test:e2e -- $files
+        env:
+          CI: 'true'
+          TESTCONTAINERS_RYUK_DISABLED: 'true'
+          POSTIMAP_IMAP_TLS_REJECT_UNAUTHORIZED: 'false'
+
+  keeper:
+    name: Keeper tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -115,15 +161,20 @@ jobs:
           docker pull axllent/mailpit:v1.28.3 &
           docker pull tomsquest/docker-radicale:3.7.6.0 &
           wait
-      - run: npm run test:e2e
+      - name: Build the keeper image
+        run: |
+          git clone --depth 1 --branch "$KEEPER_BRANCH" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
+          docker build -t postimap-keeper-ci "$RUNNER_TEMP/mail-verdict/keeper"
+      - run: npm run test:keeper
         env:
           CI: 'true'
           TESTCONTAINERS_RYUK_DISABLED: 'true'
           POSTIMAP_IMAP_TLS_REJECT_UNAUTHORIZED: 'false'
+          POSTIMAP_TEST_KEEPER_IMAGE: postimap-keeper-ci
 
   ci-ok:
     name: CI ok
-    needs: [lint-typecheck, chart, unit, integration, e2e]
+    needs: [lint-typecheck, chart, unit, integration, e2e, keeper]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -134,7 +185,8 @@ jobs:
             "${{ needs.chart.result }}" \
             "${{ needs.unit.result }}" \
             "${{ needs.integration.result }}" \
-            "${{ needs.e2e.result }}"; do
+            "${{ needs.e2e.result }}" \
+            "${{ needs.keeper.result }}"; do
             if [ "$result" != "success" ]; then
               echo "A required job did not succeed: $result"
               exit 1
