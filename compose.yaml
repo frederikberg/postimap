@@ -1,24 +1,92 @@
+# PostIMAP, the keeper that holds the keys of the accounts it syncs, and their database.
+#
+# Accounts are added by a consuming application, which makes their keys at the keeper: PostIMAP
+# alone has nothing to sync. https://github.com/frederikberg/mail-verdict is one, and its own
+# compose file brings all of this along.
 name: postimap
 
 services:
   postimap:
     image: ghcr.io/frederikberg/postimap:latest
+    # A user id of its own: locked memory, where keys lie, is counted per user id.
+    user: "10002:10002"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     volumes:
-      - ./config-custom/config.override.yaml:/app/config-custom/config.override.yaml:ro
+      - ./config-custom:/app/config-custom:ro,z
+      - sync-secret:/run/keeper:ro
     environment:
-      DB_PASSWORD: ${DB_PASSWORD}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      POSTIMAP_DATABASE_HOST: postgres
+      DB_PASSWORD: "${DB_PASSWORD:?set it in .prod.env}"
     depends_on:
       postgres:
         condition: service_healthy
+      keeper-secrets:
+        condition: service_completed_successfully
+    # No health check: a command run inside this container is reported as a stranger. Ask
+    # http://<container>:8090/readyz from outside.
     restart: unless-stopped
+
+  # Holds unlocked keys in memory only: when it stops, everybody is locked until one of their
+  # devices unlocks. Its version is written out so that `docker compose pull` never replaces it.
+  # A shell in this container ends it.
+  keeper:
+    image: ghcr.io/frederikberg/mail-verdict-keeper:1.0.0
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      KEEPER_GATE: secrets
+      KEEPER_SECRETS: /run/keeper
+      KEEPER_COPIES: "1"
+      KEEPER_PEERS: ""
+    volumes:
+      - keeper-secrets:/run/keeper:ro
+    depends_on:
+      keeper-secrets:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Makes the secrets the services prove themselves to the keeper with, once. They open nothing by
+  # themselves and need no backup: without the volumes new ones are made.
+  keeper-secrets:
+    image: ghcr.io/frederikberg/mail-verdict-keeper:1.0.0
+    user: "0:0"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    command:
+      - python
+      - -c
+      - |
+        import os, pathlib, secrets
+        made = pathlib.Path("/made")
+        for role in ("keeper", "app", "sync"):
+            file = made / "keeper" / role
+            if not file.exists():
+                file.write_text(secrets.token_urlsafe(48))
+            os.chown(file, 10001, 10001)
+            file.chmod(0o400)
+        for role, user in (("app", 1000), ("sync", 10002)):
+            file = made / role / role
+            file.write_text((made / "keeper" / role).read_text())
+            os.chown(file, user, user)
+            file.chmod(0o400)
+    volumes:
+      - keeper-secrets:/made/keeper
+      - app-secret:/made/app
+      - sync-secret:/made/sync
+    restart: "no"
 
   postgres:
     image: docker.io/postgres:18-alpine
     environment:
       POSTGRES_DB: postimap
       POSTGRES_USER: postimap
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?set it in .prod.env}"
     volumes:
       - postimap-pg-data:/var/lib/postgresql
     healthcheck:
@@ -32,3 +100,7 @@ services:
 
 volumes:
   postimap-pg-data:
+  keeper-secrets:
+  # For the consuming application: mount it at /run/keeper there.
+  app-secret:
+  sync-secret:
