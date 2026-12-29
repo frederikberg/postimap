@@ -343,6 +343,7 @@ The consumer may delete rows.
 | `keywords` | sealed | update | The tags on the message, as a list. `message.keywords`, json |
 | `keywords_hashes` | hash | update | Of each tag in keywords, `message.keyword`. Shows how many tags a message has and whether two messages of one account share one; the tags themselves cannot be read. The database compares them to see which tag was added or removed. |
 | `expunged_at` | readable | update | When the message was removed. |
+| `removed_at` | readable | read | When the mail server had carried out a removal asked for here. |
 | `created_at` | readable | read | When the row was written. |
 | `updated_at` | readable | read | When the row last changed. |
 
@@ -360,6 +361,9 @@ The consumer may delete rows.
 - A consumer may update the marks, `keywords`, `folder_id` with `imap_uid` (a move) and
   `expunged_at` (a delete). There is no insert: a message exists because the server holds
   it; [`outbox`](#outbox) creates one.
+- A removal is asked for with `expunged_at` and done when `removed_at` is set. One the
+  server refuses for good is a `sync_notifications` line instead, and the row comes back.
+  While an account is `locked` or in `error` neither happens, for as long as that takes.
 - **`id` is not durable.** A UIDVALIDITY change (the server renumbered the folder), or a folder renamed on a server without
   `OBJECTID`, replaces a folder's rows under new ids. `(account_id, msg_key)` is what a
   consumer stores its own state against.

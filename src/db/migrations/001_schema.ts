@@ -133,6 +133,7 @@ const TABLES = [
       keywords           sealed,
       keywords_hashes    BYTEA[] NOT NULL DEFAULT '{}',
       expunged_at        TIMESTAMPTZ,
+      removed_at         TIMESTAMPTZ,
       created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       CONSTRAINT messages_folder_id_imap_uid_unique UNIQUE (folder_id, imap_uid),

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `messages.removed_at` says when the mail server had carried out a removal the consumer asked for. Until then a consumer could only wait and conclude it from the lack of a failure, which is wrong while an account is locked
+
 ### Changed
 - **Version 2, as a user sees it.** What a person would recognise as theirs — message content, calendar and contact entries, server connections, outgoing drafts — is encrypted with the account's key before it is stored, and the database keeps only ids, folder membership, marks, dates, sizes and queue states. The keys come from the keeper service and are held in memory only, never written to the database. An account without its keys is paused (state `locked`): nothing is synced, retried or queued for it. The consumer contract is version 2, and there is no upgrade path — a version 1 database cannot be upgraded in place.
 - **Contract version 2.** Everything a person would recognise as theirs is encrypted by the service that writes it; the database keeps ids, folder membership, marks, dates, sizes and queue states. `docs/consumer-contract.md` is rewritten for it and `docs/classification.json` lists every column with its form, its reason or key, and what the consumer role may do with it. A version 1 database cannot be upgraded in place
