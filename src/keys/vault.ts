@@ -29,12 +29,17 @@ interface StoredRing extends HolderVersion {
 
 interface HeldRing extends KeyRing {
   fingerprint: string;
+  version: string;
+}
+
+function versionOf({ holderId, generation, keyId }: HolderVersion): string {
+  return JSON.stringify([holderId, generation, keyId]);
 }
 
 /** Changes with everything a held ring was made from. */
 function fingerprintOf(stored: StoredRing): string {
   const keys = stored.keys.map((k) => `${k.wrap_id}${k.retired_at ? "-" : "+"}`).sort();
-  return JSON.stringify([stored.holderId, stored.generation, stored.keyId, keys]);
+  return JSON.stringify([versionOf(stored), keys]);
 }
 
 function wipe(ring: KeyRing): void {
@@ -45,13 +50,14 @@ function wipe(ring: KeyRing): void {
 /**
  * The account keys this process holds, in memory only.
  *
- * An account's keys are fetched when its sync starts and kept until the version of its
- * person's key, or its own set of keys, changes in the database. They are then fetched again
- * under the new version, and dropped when that is refused or nobody answers. A person who is
- * locked is asked about again on every tick; whoever waits for them goes on by itself.
+ * An account's keys are fetched when its sync starts, and again whenever the version of its
+ * person's key or its own set of keys changes in the database. They are dropped in two cases
+ * only: the version changed and the keeper says that nobody is unlocked under the new one, or
+ * the account or its person is gone. A person who is locked is asked about again on every
+ * tick; whoever waits for them goes on by itself.
  *
- * The keeper losing its keys does not touch the ones held here: mail keeps arriving with
- * nobody online.
+ * A keeper that lost its keys or cannot be reached therefore stops nothing: mail keeps
+ * arriving with nobody online.
  */
 export class KeyVault implements RingSource {
   /** Accounts whose sync runs or waits. Keys arriving for any other are not kept. */
@@ -170,20 +176,32 @@ export class KeyVault implements RingSource {
   private async refreshChanged(): Promise<void> {
     if (this.held.size === 0) return;
     const stored = await this.read([...this.held.keys()]);
+    const changed: [string, HeldRing, StoredRing][] = [];
     for (const [accountId, ring] of [...this.held]) {
       const now = stored.get(accountId);
-      if (this.stopped || (now && fingerprintOf(now) === ring.fingerprint)) continue;
-      try {
-        if (!now) throw new LockedError("incomplete");
-        await this.fetch(accountId);
-        log.info({ accountId }, "The account's keys changed and were fetched again");
-      } catch (err) {
-        if (!(err instanceof LockedError)) log.error({ err, accountId }, "Fetching keys failed");
-        log.warn({ accountId }, "The account's keys changed and the new ones are not to be had");
-        this.drop(accountId);
-        this.lost.get(accountId)?.();
+      if (!now) this.lose(accountId, "The account's keys are gone from the database");
+      else if (fingerprintOf(now) !== ring.fingerprint) changed.push([accountId, ring, now]);
+    }
+    if (changed.length === 0 || this.stopped) return;
+
+    const { open, known } = await this.service.unlocked(changed.map(([, , now]) => now));
+    for (const [accountId, ring, now] of changed) {
+      if (this.stopped) return;
+      if (open.has(now.holderId)) {
+        if (await this.tryFetch(accountId)) {
+          log.info({ accountId }, "The account's keys changed and were fetched again");
+        }
+      } else if (known && ring.version !== versionOf(now)) {
+        this.lose(accountId, "The person's key changed and nobody is unlocked under the new one");
       }
     }
+  }
+
+  /** Drop the keys of an account in use and tell it. */
+  private lose(accountId: string, why: string): void {
+    log.warn({ accountId }, why);
+    this.drop(accountId);
+    this.lost.get(accountId)?.();
   }
 
   private async fetchUnlocked(): Promise<void> {
@@ -191,12 +209,21 @@ export class KeyVault implements RingSource {
     const stored = await this.read([...this.waiting.keys()]);
     if (stored.size === 0) return;
     const holders = new Map([...stored.values()].map((ring) => [ring.holderId, ring]));
-    const unlocked = await this.service.unlocked([...holders.values()]);
+    const { open } = await this.service.unlocked([...holders.values()]);
     for (const [accountId, ring] of stored) {
-      if (this.stopped || !unlocked.has(ring.holderId)) continue;
-      await this.fetch(accountId).catch((err) => {
-        if (!(err instanceof LockedError)) log.error({ err, accountId }, "Fetching keys failed");
-      });
+      if (this.stopped || !open.has(ring.holderId)) continue;
+      await this.tryFetch(accountId);
+    }
+  }
+
+  /** What is held stays held when it fails; the next tick asks again. */
+  private async tryFetch(accountId: string): Promise<boolean> {
+    try {
+      await this.fetch(accountId);
+      return true;
+    } catch (err) {
+      if (!(err instanceof LockedError)) log.error({ err, accountId }, "Fetching keys failed");
+      return false;
     }
   }
 
@@ -243,6 +270,7 @@ export class KeyVault implements RingSource {
       current: current as SealKey,
       byId,
       fingerprint: fingerprintOf(stored),
+      version: versionOf(stored),
     });
     if (before) wipe(before);
 

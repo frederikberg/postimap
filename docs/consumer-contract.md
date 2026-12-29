@@ -187,10 +187,16 @@ error nor a retry:
   `state_error` and the retry backoff are untouched.
 - Its rows in `sync_queue`, `outbox` and `dav_sync_queue` are not claimed. They stay
   `pending` with no attempt spent, however long it takes.
-- A keeper that cannot be reached looks the same: without keys nothing can be written about
-  the account, not even an error text. Keys PostIMAP holds stay in use while the keeper is
-  away; they are fetched again whenever the holder's `generation` or `key_id`, or the
-  account's set of keys, changes, and dropped when that is refused.
+- **Keys PostIMAP holds stay in use** while the keeper holds none for the person (all its
+  copies restarted) or cannot be reached: mail goes on. They are fetched again whenever the
+  holder's `generation` or `key_id`, or the account's set of keys, changes. They are dropped
+  only when `generation` or `key_id` changed and the keeper says that nobody is unlocked under
+  the new one, or when the account or its key holder is gone. A consumer that keeps to the
+  same rule stops and goes on together with PostIMAP.
+- An account PostIMAP holds no keys for, after its own restart say, waits as `locked` also
+  while the keeper cannot be reached: without keys nothing can be written about it, not even
+  an error text.
+- A value naming a key PostIMAP has not received yet is waited for, with no attempt spent.
 - When the keys arrive the state moves on by itself, the queues drain, and mail that
   arrived in the meantime is mirrored as new mail, with journal lines.
 

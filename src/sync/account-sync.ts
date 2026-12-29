@@ -260,6 +260,13 @@ export class AccountSync {
    * the account goes on when they arrive. Anything else is retried with backoff.
    */
   private async fail(err: unknown, message: string): Promise<void> {
+    if (err instanceof LockedError && this.seal.available) {
+      // A value names a key that is not here yet: the set of keys is being changed.
+      log.warn({ accountId: this.accountId }, "The account's newest key is not here yet");
+      await this.cleanupForRetry();
+      this.scheduleRetry();
+      return;
+    }
     if (err instanceof LockedError || !this.seal.available) {
       if (err instanceof LockedError && err.reason === "unreachable") {
         log.warn({ accountId: this.accountId }, "The keeper cannot be reached, waiting for it");
@@ -462,12 +469,7 @@ export class AccountSync {
 
       for (const folder of folders) {
         throwIfAborted(signal);
-        // A folder discovered on this cycle has no messages mirrored yet. Incremental
-        // detection would treat that emptiness as the folder's state and never set
-        // initial_sync_done, so the consumer would never see its sync_complete event.
-        const result = folder.initial_sync_done
-          ? await inbound.syncFolder(folder.id, folder.imap_name, signal)
-          : await inbound.fullSync(folder.id, folder.imap_name, true, signal);
+        const result = await inbound.syncFolder(folder.id, folder.imap_name, signal);
         totalNew += result.newMessages;
         totalUpdated += result.updatedFlags;
         totalDeleted += result.deletedMessages;

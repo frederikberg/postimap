@@ -1,17 +1,19 @@
+import { randomUUID } from "node:crypto";
 import type { ImapFlow } from "imapflow";
 import { type E2EContext, setupE2EContext, teardownE2EContext } from "./e2e-helpers.js";
 import { env } from "./env.js";
 import { connectImap } from "./imap-helpers.js";
+import { type ImapRelay, startImapRelay } from "./imap-relay.js";
 import { type ScriptedSmtp, startScriptedSmtp } from "./scripted-smtp.js";
 import { openRows, sealRow } from "./sealed-fixtures.js";
-import { type Relay, type Service, startRelay, startService } from "./service.js";
+import { type Service, startService } from "./service.js";
 import { raiseGeneration, sealOf, testKeys } from "./test-keys.js";
 import { waitFor } from "./wait-for.js";
 
 export interface MomentContext extends E2EContext {
   holderId: string;
   /** Between the service and the mail server. */
-  imapRelay: Relay;
+  imapRelay: ImapRelay;
   smtp: ScriptedSmtp;
   /** The person's own mail program. */
   mua: ImapFlow;
@@ -39,7 +41,7 @@ export async function setupMoment(prefix: string, folders: string[] = []): Promi
 
   const ctx = { ...base, holderId, smtp, mua } as MomentContext;
   const connectThrough = async () => {
-    ctx.imapRelay = await startRelay(env.IMAP_HOST, env.IMAP_PORT);
+    ctx.imapRelay = await startImapRelay();
     const login = { user: base.testEmail, password: env.MAIL_PASSWORD };
     const connection = {
       imap: { host: ctx.imapRelay.host, port: ctx.imapRelay.port, ...login },
@@ -106,4 +108,28 @@ export async function insertMail(
 /** How many messages a folder on the server holds. */
 export async function countOnServer(mua: ImapFlow, folder: string): Promise<number> {
   return (await mua.status(folder, { messages: true })).messages ?? 0;
+}
+
+/** A message as another mail program or the server's delivery would put it there. */
+export function rawMail(
+  subject: string,
+  options: { messageId?: string | null; extra?: string[] } = {},
+): Buffer {
+  const id =
+    options.messageId === undefined ? `<${randomUUID()}@elsewhere.test>` : options.messageId;
+  return Buffer.from(
+    [
+      "From: Friend <friend@elsewhere.test>",
+      "To: me@test.local",
+      `Subject: ${subject}`,
+      "Date: Tue, 01 Dec 2026 10:00:00 +0000",
+      ...(id ? [`Message-ID: ${id}`] : []),
+      ...(options.extra ?? []),
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      `Body of ${subject}`,
+      "",
+    ].join("\r\n"),
+  );
 }

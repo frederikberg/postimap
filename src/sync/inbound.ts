@@ -104,6 +104,12 @@ export class InboundSync {
       // 1. Get folder state from PG
       const pins = await this.getFolderPins(folderId);
 
+      // A copy that was cut short is finished as what it is. The incremental path would take
+      // what is missing for mail that has just arrived.
+      if (!pins.copied || (await this.isReplaying(folderId))) {
+        return this.fullSync(folderId, folderImapName, !pins.copied, signal);
+      }
+
       // 2. Get pending outbound UIDs (loop guard)
       const pendingUids = await getPendingOutboundUids(this.db, this.accountId, folderId);
 
@@ -301,7 +307,7 @@ export class InboundSync {
           return result;
         }
 
-        const replaying = await this.startOverIfRenumbered(folderId, mailbox.uidValidity);
+        const { replaying, highestModseq } = await this.startOverIfRenumbered(folderId, mailbox);
 
         // Search all UIDs
         const allUids = await this.client.client.search({ all: true }, { uid: true });
@@ -319,7 +325,7 @@ export class InboundSync {
 
         if (allUids === false || allUids.length === 0) {
           log.info({ folderId }, "Folder is empty");
-          await this.updateFolderState(folderId, mailbox, mailbox.highestModseq ?? null);
+          await this.updateFolderState(folderId, mailbox, highestModseq);
         } else {
           // Diff first, in both directions. What the server has and PG lacks is fetched;
           // what PG has and the server lacks is expunged. Fetching only the difference is
@@ -360,7 +366,7 @@ export class InboundSync {
           }
 
           // Update folder state
-          await this.updateFolderState(folderId, mailbox, mailbox.highestModseq ?? null);
+          await this.updateFolderState(folderId, mailbox, highestModseq);
         }
         if (replaying) {
           await this.db.deleteFrom("folder_replays").where("folder_id", "=", folderId).execute();
@@ -409,11 +415,19 @@ export class InboundSync {
    * start and every resumption after a lock comes through here, since a folder can be
    * renumbered while nobody watches.
    *
-   * Returns whether the folder is being mirrored again: now, or since an earlier run that
-   * did not get to the end.
+   * Returns whether the folder is being mirrored again (now, or since an earlier run that did
+   * not get to the end) and the change counter its rows are known to be up to. A full sync
+   * compares which messages there are and not their marks, so it leaves the counter where it
+   * was: the next incremental cycle then reports every mark changed since, also while nobody
+   * was looking.
    */
-  private async startOverIfRenumbered(folderId: string, uidValidity: bigint): Promise<boolean> {
-    const { uidvalidity } = await this.getFolderPins(folderId);
+  private async startOverIfRenumbered(
+    folderId: string,
+    mailbox: MailboxObject,
+  ): Promise<{ replaying: boolean; highestModseq: bigint | null }> {
+    const { uidvalidity, highestmodseq } = await this.getFolderPins(folderId);
+    const uidValidity = mailbox.uidValidity;
+    const current = mailbox.highestModseq ?? null;
     if (uidvalidity !== null && uidvalidity !== uidValidity) {
       log.warn({ folderId }, "UIDVALIDITY changed, mirroring the folder again");
       // Before the rows go: a queued operation is a UID captured under the old numbering,
@@ -421,18 +435,25 @@ export class InboundSync {
       // Dead-lettering them tells the consumer its write never landed rather than letting
       // it hit the wrong mail.
       await invalidateFolderQueue(this.db, this.seal, folderId);
-      await resetFolderMessages(this.db, folderId, uidValidity);
-      return true;
+      await resetFolderMessages(this.db, folderId, uidValidity, current);
+      return { replaying: true, highestModseq: current };
     }
     if (uidvalidity === null) {
       // Recorded before the first row, not after the last one: a first copy that is cut
       // short and resumed much later has to notice a renumbering too.
       await this.db
         .updateTable("folders")
-        .set({ uidvalidity: String(uidValidity) })
+        .set({
+          uidvalidity: String(uidValidity),
+          highestmodseq: current === null ? null : String(current),
+        })
         .where("id", "=", folderId)
         .execute();
     }
+    return { replaying: await this.isReplaying(folderId), highestModseq: highestmodseq ?? current };
+  }
+
+  private async isReplaying(folderId: string): Promise<boolean> {
     const pending = await this.db
       .selectFrom("folder_replays")
       .select("folder_id")
@@ -443,10 +464,17 @@ export class InboundSync {
   }
 
   /** The `folders` row's own sync bookkeeping. One row, no message-table read. */
-  private async getFolderPins(folderId: string): Promise<FolderPins> {
+  private async getFolderPins(folderId: string): Promise<FolderPins & { copied: boolean }> {
     const folder = await this.db
       .selectFrom("folders")
-      .select(["id", "uidvalidity", "highestmodseq", "uidnext", "last_synced_at"])
+      .select([
+        "id",
+        "uidvalidity",
+        "highestmodseq",
+        "uidnext",
+        "last_synced_at",
+        "initial_sync_done",
+      ])
       .where("id", "=", folderId)
       .executeTakeFirstOrThrow();
 
@@ -456,6 +484,7 @@ export class InboundSync {
       highestmodseq: folder.highestmodseq ? BigInt(folder.highestmodseq) : null,
       uidnext: folder.uidnext ? BigInt(folder.uidnext) : null,
       lastSyncedAt: folder.last_synced_at,
+      copied: folder.initial_sync_done,
     };
   }
 

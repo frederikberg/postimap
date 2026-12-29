@@ -209,6 +209,12 @@ export class DavAccountSync {
       this.scheduleRetry();
       return;
     }
+    if (this.seal.available) {
+      // A value names a key that is not here yet: the set of keys is being changed.
+      log.warn({ accountId: this.accountId }, "The account's newest key is not here yet");
+      this.scheduleRetry();
+      return;
+    }
     if (err instanceof LockedError && err.reason === "unreachable") {
       log.warn({ accountId: this.accountId }, "The keeper cannot be reached, waiting for it");
     }

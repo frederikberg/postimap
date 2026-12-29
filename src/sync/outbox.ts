@@ -13,7 +13,7 @@ import { parseHeaders } from "../protocol/mime-parser.js";
 import { smtpTransportOptions, transmit } from "../smtp.js";
 import { type Failure, failureOf, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
-import { computeDelay, retryWithBackoff } from "../util/retry.js";
+import { computeDelay, inAMoment, retryWithBackoff } from "../util/retry.js";
 import type { AccountConnection } from "./account-sync.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
 
@@ -249,12 +249,15 @@ export class OutboxProcessor {
     }
   }
 
-  /** Put claimed rows nobody has started back in the queue. */
-  private async releaseClaims(ids: string[]): Promise<void> {
+  /**
+   * Put claimed rows back in the queue. `later` is for a row that needs a key which is not
+   * here yet although others are: asked again at once, it would turn in circles.
+   */
+  private async releaseClaims(ids: string[], later = false): Promise<void> {
     await withSyncWriter(this.db, (trx) =>
       trx
         .updateTable("outbox")
-        .set({ status: "pending" })
+        .set({ status: "pending", ...(later ? { next_retry_at: inAMoment() } : {}) })
         .where("id", "in", ids)
         .where("status", "=", "processing")
         .execute(),
@@ -402,7 +405,7 @@ export class OutboxProcessor {
     } catch (err) {
       if (stoppedByLock(err, seal, epoch)) {
         log.info({ entryId: entry.id }, "Account locked, outbox entry put back");
-        await this.releaseClaims([entry.id]);
+        await this.releaseClaims([entry.id], seal.available);
         return;
       }
       log.error({ err, entryId: entry.id }, "Outbox entry failed");

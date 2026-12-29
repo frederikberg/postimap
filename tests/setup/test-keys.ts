@@ -7,6 +7,7 @@ import {
   type HolderVersion,
   type KeyService,
   OutdatedError,
+  type Unlocked,
   type WrappedKey,
 } from "../../src/keys/keeper-client.js";
 import { KeyVault } from "../../src/keys/vault.js";
@@ -54,9 +55,10 @@ export class TestKeyService implements KeyService {
     );
   }
 
-  async unlocked(versions: HolderVersion[]): Promise<Set<string>> {
-    if (this.down) return new Set();
-    return new Set(versions.map((v) => v.holderId).filter((id) => !this.locked.has(id)));
+  async unlocked(versions: HolderVersion[]): Promise<Unlocked> {
+    if (this.down) return { open: new Set(), known: false };
+    const open = new Set(versions.map((v) => v.holderId).filter((id) => !this.locked.has(id)));
+    return { open, known: true };
   }
 }
 
