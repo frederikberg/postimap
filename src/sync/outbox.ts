@@ -11,7 +11,7 @@ import type { ImapClient } from "../imap/pool.js";
 import { type AccountSeal, type SealOf, stoppedByLock } from "../keys/account-seal.js";
 import { parseHeaders } from "../protocol/mime-parser.js";
 import { smtpTransportOptions, transmit } from "../smtp.js";
-import { type Failure, failureOf, type LibraryError, OperationError } from "../util/failure.js";
+import { type Failure, failureOf, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 import { computeDelay, retryWithBackoff } from "../util/retry.js";
 import type { AccountConnection } from "./account-sync.js";
@@ -140,6 +140,7 @@ export class OutboxProcessor {
       release: (ids) => this.releaseClaims(ids),
       schedule: (accountId) => this.scheduleBatch(accountId),
       overdue: (stallSeconds) => this.overdueAccounts(stallSeconds),
+      processing: () => this.processing(),
       sweepExtra: (stallSeconds) => this.reportStuck(stallSeconds),
     });
   }
@@ -258,6 +259,14 @@ export class OutboxProcessor {
         .where("status", "=", "processing")
         .execute(),
     );
+  }
+
+  private processing(): Promise<{ id: string; accountId: string }[]> {
+    return this.db
+      .selectFrom("outbox")
+      .select(["id", "account_id as accountId"])
+      .where("status", "=", "processing")
+      .execute();
   }
 
   private async overdueAccounts(stallSeconds: number): Promise<OverdueAccount[]> {
@@ -474,20 +483,21 @@ export class OutboxProcessor {
         password,
         tlsRejectUnauthorized: this.smtpTlsRejectUnauthorized,
       });
-      try {
-        await transmit(options, { envelope, messageId: handOver.messageId, raw }, () =>
-          this.recordHandOver(entry, handOver),
+      const sent = await transmit(options, { envelope, messageId: handOver.messageId, raw }, () =>
+        this.recordHandOver(entry, handOver),
+      );
+      if (sent.outcome === "unconfirmed") {
+        log.warn(
+          { err: sent.err, entryId: entry.id },
+          "The server did not confirm a message it was given",
         );
-      } catch (err) {
-        const recorded = entry.sent_message_id !== null;
-        if (recorded && (err as LibraryError).responseCode === undefined) {
-          log.warn({ err, entryId: entry.id }, "The server did not confirm a message it was given");
-          await this.settleUnconfirmed(seal, entry, draft, folder, handOver.messageId);
-          return;
-        }
-        // The server said no: nothing left, and the next attempt starts from the beginning.
-        if (recorded) await this.recordHandOver(entry, null);
-        throw err;
+        await this.settleUnconfirmed(seal, entry, draft, folder, handOver.messageId);
+        return;
+      }
+      if (sent.outcome === "not sent") {
+        // The next attempt starts from the beginning, not from "may have been sent".
+        if (entry.sent_message_id !== null) await this.recordHandOver(entry, null);
+        throw sent.err;
       }
       justSent = true;
       await this.recordAccepted(entry);
@@ -609,12 +619,16 @@ export class OutboxProcessor {
     };
   }
 
-  /** Note on the row that the server is about to have the whole message, or that it has not. */
+  /**
+   * Note on the row that the server is about to have the whole message, or that it has not.
+   * `entry` says so from the start: a write nobody confirmed may have been made.
+   */
   private async recordHandOver(entry: OutboxRow, handOver: HandOver | null): Promise<void> {
     const columns = {
       sent_message_id: handOver?.sent_message_id ?? null,
       sent_msg_key: handOver?.sent_msg_key ?? null,
     };
+    if (handOver) entry.sent_message_id = columns.sent_message_id;
     await withSyncWriter(this.db, (trx) =>
       trx.updateTable("outbox").set(columns).where("id", "=", entry.id).execute(),
     );
@@ -632,7 +646,7 @@ export class OutboxProcessor {
         withSyncWriter(this.db, (trx) =>
           trx.updateTable("outbox").set({ sent_at: sentAt }).where("id", "=", entry.id).execute(),
         ),
-      { maxRetries: 6, baseDelay: 500, maxDelay: 15_000, jitter: false },
+      { maxRetries: 20, baseDelay: 500, maxDelay: 15_000, jitter: false },
     );
     entry.sent_at = sentAt;
   }
