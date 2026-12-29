@@ -40,7 +40,7 @@ beforeEach(async () => {
 
   await insertDavAccount(pgSql, { id: davAccountId, is_active: true, state: "active" });
   await pgSql`INSERT INTO dav_collections ${pgSql(sealRow("dav_collections", { id: davCollectionId, account_id: davAccountId, kind: "calendar", href: "https://dav.example.org/u/cal/", slug: "cal", display_name: "Cal" }))}`;
-  await pgSql`INSERT INTO dav_objects ${pgSql(sealRow("dav_objects", { id: davObjectId, account_id: davAccountId, collection_id: davCollectionId, href: "https://dav.example.org/u/cal/evt-1.ics", etag: '"etag1"', kind: "calendar", data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", uid: "evt-1" }))}`;
+  await pgSql`INSERT INTO dav_objects ${pgSql(sealRow("dav_objects", { id: davObjectId, account_id: davAccountId, collection_id: davCollectionId, href: "https://dav.example.org/u/cal/evt-1.ics", etag: '"etag1"', kind: "calendar", data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" }))}`;
 });
 
 /** Runs `fn` as postimap_app; always rolls back so attempts never persist. */

@@ -15,6 +15,7 @@ import {
   createTestSchema,
   dropTestSchema,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, nameHash, sealRow } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
@@ -35,18 +36,9 @@ beforeAll(async () => {
   db = createTestDb(getDatabaseUrl(schema));
 
   // Insert a test account
-  const result = await db
-    .insertInto("accounts")
-    .values({
-      name: `folder-sync-test-${randomUUID().slice(0, 8)}`,
-      imap_host: env.IMAP_HOST,
-      imap_port: env.IMAP_PORT,
-      imap_user: testEmail,
-      imap_password: Buffer.from("encrypted-placeholder"),
-    })
-    .returning("id")
-    .executeTakeFirstOrThrow();
-  accountId = result.id;
+  const schemaSql = connectPg(schema);
+  accountId = await insertAccount(schemaSql);
+  await schemaSql.end();
 
   imapClient = new ImapClient({
     host: env.IMAP_HOST,
@@ -151,7 +143,7 @@ describe("syncFoldersToPg", () => {
       .selectFrom("folders")
       .select("id")
       .where("account_id", "=", accountId)
-      .where("imap_name", "=", tempFolder)
+      .where("imap_name_hash", "=", nameHash(accountId, tempFolder))
       .executeTakeFirstOrThrow();
 
     // Delete the folder
@@ -221,7 +213,7 @@ describe("syncFoldersToPg", () => {
         .selectFrom("folders")
         .select("subscribed")
         .where("account_id", "=", accountId)
-        .where("imap_name", "=", name)
+        .where("imap_name_hash", "=", nameHash(accountId, name))
         .executeTakeFirst();
       expect(row?.subscribed).toBe(true);
 
@@ -236,7 +228,7 @@ describe("syncFoldersToPg", () => {
         .selectFrom("folders")
         .select("subscribed")
         .where("account_id", "=", accountId)
-        .where("imap_name", "=", name)
+        .where("imap_name_hash", "=", nameHash(accountId, name))
         .executeTakeFirst();
       expect(after?.subscribed).toBe(false);
     } finally {
@@ -257,7 +249,13 @@ describe("syncFoldersToPg", () => {
       await withSyncWriter(db, (trx) =>
         trx
           .insertInto("folders")
-          .values({ account_id: accountId, imap_name: parent, separator: "/" })
+          .values(
+            sealRow("folders", {
+              account_id: accountId,
+              imap_name: parent,
+              separator: "/",
+            }) as never,
+          )
           .execute(),
       );
 
