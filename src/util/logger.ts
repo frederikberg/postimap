@@ -3,7 +3,11 @@ import { errorClassOf, type LibraryError } from "./failure.js";
 
 /** Only the frames of a stack: its first lines repeat the message. */
 function framesOf(err: Error): string | undefined {
-  const frames = err.stack?.split("\n").filter((line) => /^\s+at /.test(line));
+  // The message can span lines of its own that look like frames.
+  const frames = err.stack
+    ?.replace(err.message, "")
+    .split("\n")
+    .filter((line) => /^\s+at /.test(line));
   return frames?.length ? frames.join("\n") : undefined;
 }
 
