@@ -38,7 +38,9 @@ export const env = {
   // Toxiproxy
   TOXIPROXY_HOST: process.env.POSTIMAP_TEST_TOXIPROXY_HOST ?? "127.0.0.1",
   TOXIPROXY_PORT: Number.parseInt(process.env.POSTIMAP_TEST_TOXIPROXY_PORT ?? "8474", 10),
-  TOXIPROXY_IMAP_UPSTREAM: process.env.POSTIMAP_TEST_TOXIPROXY_IMAP_UPSTREAM ?? "mailserver:31143",
+  // Set by global-setup to the mail server's address on the shared container network;
+  // the default only applies outside a container-backed run.
+  TOXIPROXY_IMAP_UPSTREAM: process.env.POSTIMAP_TEST_TOXIPROXY_IMAP_UPSTREAM ?? "127.0.0.1:31143",
   // Host-mapped listen ports for chaos proxies, assigned dynamically by global-setup
   TOXIPROXY_IMAP_PORT: Number.parseInt(
     process.env.POSTIMAP_TEST_TOXIPROXY_IMAP_PORT ?? "21001",
