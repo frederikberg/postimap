@@ -122,9 +122,7 @@ test("E2E: what did not change is not written: calendars and contacts", async ()
     await passes();
     expect(await state(ctx.pgSql)).toEqual(before);
 
-    // The server has a new marker for the same content.
-    await client.put(`${calendar}a.ics`, sampleEvent("a"), "text/calendar", {});
-    // And it does not know the marker the mirror holds for the calendar.
+    // The server does not know the marker the mirror holds for the calendar.
     await ctx.pgSql.begin(async (tx) => {
       await tx`SET LOCAL postimap.writer = 'sync'`;
       await tx`UPDATE dav_collections SET sync_token = 'http://radicale.org/ns/sync/gone', ctag = 'x'`;
@@ -134,6 +132,21 @@ test("E2E: what did not change is not written: calendars and contacts", async ()
     await passes();
     expect(await state(ctx.pgSql)).toEqual(before);
     expect(await news(ctx.pgSql)).toEqual([]);
+
+    // Each entry has another marker on the server than here, and the same content.
+    const content = () => ctx.pgSql`SELECT id, data, envelope, href FROM dav_objects ORDER BY id`;
+    const stored = [...(await content())];
+    await service.stop();
+    await ctx.pgSql.begin(async (tx) => {
+      await tx`SET LOCAL postimap.writer = 'sync'`;
+      await tx`UPDATE dav_objects SET etag = 'another'`;
+    });
+    service = await startService(ctx.schema, options);
+    await waitFor(
+      async () => (await ctx.pgSql`SELECT 1 FROM dav_objects WHERE etag = 'another'`).length === 0,
+      { timeout: 15_000 },
+    );
+    expect([...(await content())]).toEqual(stored);
   } finally {
     await service.stop();
     await teardownDavE2EContext(ctx);
