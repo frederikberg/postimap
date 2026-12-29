@@ -147,16 +147,19 @@ describe("E2E: inbound sync", () => {
       "messages",
       ctx.pgSql`
       SELECT * FROM messages
-      WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL AND subject LIKE 'Bulk message%'
+      WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL
     `,
     );
+    const bulk = rows.filter(
+      (r) => typeof r.subject === "string" && r.subject.startsWith("Bulk message"),
+    );
 
-    expect(rows.length).toBeGreaterThanOrEqual(BULK_COUNT);
+    expect(bulk.length).toBeGreaterThanOrEqual(BULK_COUNT);
 
-    const nullBodies = rows.filter((r) => r.body_text === null);
+    const nullBodies = bulk.filter((r) => r.body_text === null);
     expect(nullBodies).toHaveLength(0);
 
-    const unseenCount = rows.filter((r) => !r.is_seen).length;
+    const unseenCount = bulk.filter((r) => !r.is_seen).length;
     expect(unseenCount).toBe(0);
   });
 
@@ -202,8 +205,10 @@ describe("E2E: inbound sync", () => {
       ctx.pgSql`
       SELECT *
       FROM messages
-      WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL
-        AND subject IN (${largeSubject}, ${smallSubject})
+      WHERE id = ANY(${[
+        ...(await withSubject(ctx.pgSql, ctx.accountId, largeSubject)),
+        ...(await withSubject(ctx.pgSql, ctx.accountId, smallSubject)),
+      ]})
     `,
     );
     expect(rows).toHaveLength(2);
@@ -221,7 +226,7 @@ describe("E2E: inbound sync", () => {
     const attachmentRows = await ctx.pgSql`
       SELECT a.id FROM attachments a
       JOIN messages m ON m.id = a.message_id
-      WHERE m.subject = ${largeSubject}
+      WHERE m.id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, largeSubject)})
     `;
     expect(attachmentRows).toHaveLength(0);
   });
