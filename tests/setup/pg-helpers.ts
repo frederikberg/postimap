@@ -70,11 +70,8 @@ export async function insertMirroredFolder(
  * TRUNCATE all application tables (for E2E test isolation within a shared schema).
  */
 export async function truncateAll(sql: postgres.Sql): Promise<void> {
-  await sql.unsafe(
-    "TRUNCATE sync_audit, sync_queue, sync_state, attachments, messages, folders, " +
-      "outbox_attachments, outbox, accounts, " +
-      "dav_notifications, dav_sync_queue, dav_objects, dav_collections, dav_accounts CASCADE",
-  );
+  // Everything else hangs off a key holder.
+  await sql.unsafe("TRUNCATE key_holders, journal, journal_floors CASCADE");
 }
 
 /**

@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- **Contract version 2.** Everything a person would recognise as theirs is encrypted by the service that writes it; the database keeps ids, folder membership, marks, dates, sizes and queue states. `docs/consumer-contract.md` is rewritten for it and `docs/classification.json` lists every column with its form, its reason or key, and what the consumer role may do with it. A version 1 database cannot be upgraded in place
+- The schema is one migration. Sealed columns have the type `sealed`, which refuses bytes that are not a sealed value; keyed hashes (`blind_hash`) and digests (`digest`) stand beside them where the database has to tell equal from different: `msg_key`, `message_id_hash`, `imap_name_hash`, `keywords_hashes`, `raw_source_digest`, `data_digest`, `uid_hash`, `href_hash`
+- A list row is one sealed `envelope` (subject, sender, recipients, first words) on `messages`, and one on `dav_objects`. Server connection details are one sealed `connection` value per account, an outgoing message one sealed `draft`
+- `journal` holds one content-free line per change, written in the changing transaction, with its transaction number. `journal_after()` returns an account's next lines in an order that misses none; `journal_cursor_state()` tells a reader whether its position is still good. `postimap_events` carries the same line
+- Accounts belong to a `key_holders` row and carry their keys in `account_keys`, wrapped with the holder's key. An account whose holder is not unlocked is `locked`: not synced, not retried, its queues untouched
+- An UPDATE that changes nothing writes nothing, and saving the same calendar or contact content again keeps the stored bytes
+- Server error texts are sealed; a readable `error_class` beside each says what kind of failure it was
+- Full-text and trigram search columns and indexes are gone, and with them the `pg_trgm` requirement
 - Updated mailparser (3.15.14).
 
 ## [1.13.7] - 2026-12-26
