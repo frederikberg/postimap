@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A message's first words in `envelope` begin with what somebody wrote: separators, the header block of a forwarded message and "view in your browser" lines are left out
 - The kind of a file and the colour and components of a calendar are stored in their own form only, so no text a sender or a server wrote stays readable there
 - After a dump was loaded into another database server, no journal reader would have moved on: the numbers in it belong to the old server. PostIMAP begins such a journal afresh when it starts
+- A star or read mark on its way to the mail server is kept when its folder is copied again, for example after the server renumbered it
 
 ## [1.13.7] - 2026-12-26
 
