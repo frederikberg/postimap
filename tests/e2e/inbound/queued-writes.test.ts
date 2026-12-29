@@ -145,7 +145,8 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     await inbound().fullSync(ctx.folderId, "INBOX", true);
 
     const rows = await ctx.pgSql<{ id: string; folder_id: string; imap_uid: string | null }[]>`
-      SELECT id, folder_id, imap_uid FROM messages WHERE subject = ${subject}
+      SELECT id, folder_id, imap_uid FROM messages
+      WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})
     `;
     expect(rows).toHaveLength(1);
     expect(rows[0].folder_id).toBe(archiveId);

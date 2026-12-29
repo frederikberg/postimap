@@ -8,7 +8,7 @@ import {
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
-import { nameHash } from "../../setup/sealed-fixtures.js";
+import { nameHash, openRows } from "../../setup/sealed-fixtures.js";
 
 let ctx: E2EContext;
 
@@ -147,10 +147,10 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
 
       // The configured default seeded INBOX, and every other folder got an honest 'off'
       // rather than a NULL that would read as "not looked at yet".
-      const seeded = await ctx.pgSql<{ imap_name: string; idle_status: string }[]>`
-        SELECT imap_name, idle_status FROM folders
-        WHERE account_id = ${ctx.accountId} ORDER BY imap_name
-      `;
+      const seeded = await openRows(
+        "folders",
+        ctx.pgSql`SELECT * FROM folders WHERE account_id = ${ctx.accountId}`,
+      );
       const statusOf = (name: string) => seeded.find((f) => f.imap_name === name)?.idle_status;
       expect(statusOf("INBOX")).toBe("watching");
       expect(statusOf("Work")).toBe("off");
@@ -163,10 +163,10 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
       await accountSync.requestSync();
 
       expect(accountSync.getIdleFolderCount()).toBe(1);
-      const after = await ctx.pgSql<{ imap_name: string; idle_status: string }[]>`
-        SELECT imap_name, idle_status FROM folders
-        WHERE account_id = ${ctx.accountId} ORDER BY imap_name
-      `;
+      const after = await openRows(
+        "folders",
+        ctx.pgSql`SELECT * FROM folders WHERE account_id = ${ctx.accountId}`,
+      );
       const afterStatus = (name: string) => after.find((f) => f.imap_name === name)?.idle_status;
       expect(afterStatus("Work")).toBe("watching");
       // And the default does not creep back: idle_status is no longer NULL for INBOX, which
