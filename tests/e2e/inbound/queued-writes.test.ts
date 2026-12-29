@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { InboundSync } from "../../../src/sync/inbound.js";
+import { OutboundProcessor } from "../../../src/sync/outbound.js";
 import {
   clearMailpitMessages,
   connectImap,
   deliverTestEmail,
   type E2EContext,
+  getDatabaseUrl,
   setupE2EContext,
   teardownE2EContext,
   testCapabilities,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { pauseAt } from "../../setup/pause-point.js";
 import { insertMirroredFolder } from "../../setup/pg-helpers.js";
 import { sealRow, withSubject } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
@@ -151,5 +154,93 @@ describe("E2E: inbound sync does not undo a queued outbound write", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].folder_id).toBe(archiveId);
     expect(rows[0].imap_uid).toBeNull();
+  });
+});
+
+describe("E2E: copying a folder does not overwrite a mark on its way to the server", () => {
+  function outbound(): OutboundProcessor {
+    return new OutboundProcessor(
+      ctx.db,
+      getDatabaseUrl(ctx.schema),
+      () => ctx.imapClient,
+      async () => testCapabilities,
+      60_000,
+      60_000,
+      5,
+      sealOf,
+    );
+  }
+
+  async function mirrorOne(label: string): Promise<{ id: string; uid: string }> {
+    const subject = `${label} ${randomUUID().slice(0, 8)}`;
+    await deliverToInbox(subject);
+    await refresh();
+    await inbound().fullSync(ctx.folderId, "INBOX", true);
+    const [row] = await ctx.pgSql<{ id: string; uid: string }[]>`
+      SELECT id, imap_uid::text AS uid FROM messages
+      WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
+    return row;
+  }
+
+  async function marks(id: string): Promise<{ is_flagged: boolean; is_answered: boolean }> {
+    const [row] = await ctx.pgSql<{ is_flagged: boolean; is_answered: boolean }[]>`
+      SELECT is_flagged, is_answered FROM messages WHERE id = ${id}`;
+    return row;
+  }
+
+  test("a row that gets its UID while the folder is copied keeps the star, and another program's mark still arrives", async () => {
+    const msg = await mirrorOne("Star during copy");
+    // A message moved in: it has no UID until the move's result is written back.
+    await ctx.pgSql`UPDATE messages SET imap_uid = NULL WHERE id = ${msg.id}`;
+    await ctx.pgSql`UPDATE messages SET is_flagged = true WHERE id = ${msg.id}`;
+
+    const other = await connectImap({ user: ctx.testEmail, password: ctx.testPassword });
+    try {
+      await other.mailboxOpen("INBOX");
+      await other.messageFlagsAdd(msg.uid, ["\\Answered"], { uid: true });
+    } finally {
+      await other.logout();
+    }
+
+    // The write-back lands after the copy has worked out which UIDs it lacks.
+    const client = ctx.imapClient.client;
+    const fetch = client.fetch.bind(client);
+    client.fetch = async function* (...args: Parameters<typeof fetch>) {
+      await ctx.pgSql`UPDATE messages SET imap_uid = ${msg.uid} WHERE id = ${msg.id}`;
+      yield* fetch(...args);
+    };
+    try {
+      await refresh();
+      await inbound().fullSync(ctx.folderId, "INBOX", false);
+    } finally {
+      client.fetch = fetch;
+    }
+    expect((await marks(msg.id)).is_flagged).toBe(true);
+
+    await outbound().drain(ctx.accountId);
+    await refresh();
+    await inbound().syncFolder(ctx.folderId, "INBOX");
+    expect(await marks(msg.id)).toEqual({ is_flagged: true, is_answered: true });
+  });
+
+  test("a row that gets its UID while the message is being stored keeps the star", async () => {
+    const msg = await mirrorOne("Star during store");
+    // Under another number the copy takes the message for one it lacks.
+    await ctx.pgSql`UPDATE messages SET imap_uid = imap_uid + 1000 WHERE id = ${msg.id}`;
+    await ctx.pgSql`UPDATE messages SET is_flagged = true WHERE id = ${msg.id}`;
+    const pause = await pauseAt(ctx.pgSql, { table: "messages", event: "INSERT" });
+
+    await refresh();
+    const copy = inbound().fullSync(ctx.folderId, "INBOX", false);
+    try {
+      await pause.reached();
+      await ctx.pgSql`UPDATE messages SET imap_uid = ${msg.uid} WHERE id = ${msg.id}`;
+    } finally {
+      await pause.release();
+    }
+    await copy;
+
+    expect((await marks(msg.id)).is_flagged).toBe(true);
+    await outbound().drain(ctx.accountId);
   });
 });
