@@ -641,7 +641,8 @@ and a reader that had passed that number would never see it. Do not read the tab
   `stale`. `gap`: lines after the position were removed by age (`retention.journal_days`).
   `stale`: the position is not one of this database, as after a restore from a backup. In
   both cases the reader compares its own state with the tables and starts from
-  `journal_now()`.
+  `journal_now()`. After a dump was loaded into another database server, PostIMAP begins
+  the journal afresh at its next start, and every earlier position answers one of the two.
 
 ### `journal_floors`
 

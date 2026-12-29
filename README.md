@@ -9,7 +9,7 @@
 </td>
 <td>
 <h1>PostIMAP</h1>
-Your mailbox as PostgreSQL tables, in both directions.
+Your mailbox as PostgreSQL tables, in both directions, with its content encrypted.
 </td>
 </tr>
 </table>
@@ -19,9 +19,13 @@ Your mailbox as PostgreSQL tables, in both directions.
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 PostIMAP mirrors IMAP mailboxes, and CalDAV calendars and CardDAV address books, into PostgreSQL:
-every message, body and attachment, kept in sync both ways. Your app reads and writes plain SQL.
-Mark a row read and the mail server sees `\Seen`; new mail arrives and a row appears. PostIMAP
-handles the protocols in the background.
+every message, body and attachment, kept in sync both ways. Your app reads and writes SQL. Mark a row
+read and the mail server sees `\Seen`; new mail arrives and a row appears. PostIMAP handles the
+protocols in the background.
+
+What a person would recognise as theirs (subjects, addresses, texts, attachments, folder names,
+passwords, events, contacts) is encrypted before it is written, with keys that only the person can
+unlock. The database shows the shape of a mailbox: how many messages, when, how large, read or not.
 
 ## Why
 
@@ -31,8 +35,9 @@ handles the protocols in the background.
   listens on one notification channel. The write contract is enforced with column-level grants,
   so a write outside it fails with `permission denied` instead of silently doing nothing.
 - **Full replication.** PostgreSQL always has a complete copy. No on-demand fetching, no lookback
-  window, no lazy loading: `SELECT * FROM messages` gives you everything, searchable with
-  PostgreSQL's own full-text search.
+  window, no lazy loading.
+- **The database is no place to read mail.** Its administrator, a copy of its disk and a backup see
+  ids, dates, sizes and marks, and no content.
 - **Bidirectional.** Flags, moves, deletes, new folders, sent mail and drafts go back to the server.
   Changes made in any other mail client come in.
 
@@ -40,51 +45,52 @@ handles the protocols in the background.
 
 ```
 your app  ⇄  PostgreSQL (SQL + LISTEN/NOTIFY)  ⇄  PostIMAP  ⇄  IMAP, SMTP, CalDAV, CardDAV servers
+    └──────────────→  keeper (keys, in memory)  ←──────┘
 ```
 
 Your app and PostIMAP never talk to each other directly; they share a database. Triggers pick up
-your app's writes and queue them for the server. PostIMAP writes what it learns from the server
-and announces each change on the `postimap_events` channel. The server is authoritative: when in
-doubt, its state wins. [docs/how-it-works.md](docs/how-it-works.md) has the detail.
+your app's writes and queue them for the server. PostIMAP writes what it learns from the
+server, notes each change in a journal and announces it on the `postimap_events` channel. The server
+is authoritative: when in doubt, its state wins. [docs/how-it-works.md](docs/how-it-works.md) has the
+detail.
+
+Both encrypt what they write and open what they read, with the same key per account. The
+[keeper](https://github.com/frederikberg/mail-verdict/tree/main/keeper) is a small service that holds
+people's unlocked keys in memory and hands each side the ones it may have. An account whose keys are
+not there is `locked`: it waits, mail stays at the provider, and nothing is lost.
 
 ## Using it from your app
 
-Add an account, and PostIMAP starts syncing it without a restart:
+What needs no content is plain SQL:
 
 ```sql
-INSERT INTO accounts (name, imap_host, imap_port, imap_user, imap_password)
-VALUES ('me@example.com', 'imap.example.com', 993, 'me@example.com',
-        '\x00' || convert_to('the-password', 'UTF8'));
-```
+-- How many unread messages the inbox has.
+SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+WHERE f.special_use = 'inbox' AND NOT m.is_seen AND m.expunged_at IS NULL;
 
-Read the inbox:
-
-```sql
-SELECT m.subject, m.from_addr, m.received_at, m.is_seen
-FROM messages m JOIN folders f ON f.id = m.folder_id
-WHERE f.special_use = 'inbox' AND m.expunged_at IS NULL
-ORDER BY m.received_at DESC;
-```
-
-Mark a message read, and send one (sending needs the account's `smtp_*` columns set as well):
-
-```sql
+-- Mark one read; PostIMAP tells the mail server.
 UPDATE messages SET is_seen = true WHERE id = $1;
 
-INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text)
-VALUES ($1, 'send', '["them@example.com"]', 'Hello', 'Hi there.');
-```
-
-Watch for changes:
-
-```sql
+-- What changed since the last look, in an order that misses nothing.
+SELECT * FROM journal_after($account, $xid, $seq, 200);
 LISTEN postimap_events;
 ```
 
-That is the whole integration. [docs/consumer-contract.md](docs/consumer-contract.md) is the
-authoritative reference: every table, exactly which columns a consumer may write, the
-notification payloads, the credential format, and worked SQL for moving, deleting, drafts,
-folders, calendars and contacts, and for testing a sign-in before adding an account.
+Content is one sealed value where a program would otherwise read several columns: `messages.envelope`
+holds subject, sender, recipients and the first words, `accounts.connection` the servers and the
+password, `outbox.draft` a mail to send. Your app seals and opens them, so it needs three things
+PostIMAP does not provide:
+
+- a **keeper**, and a way in for each person;
+- the **format** of a sealed value and of the keyed hashes, with test vectors:
+  [docs/consumer-contract.md](docs/consumer-contract.md#sealed-values);
+- an account's **keys**, made when the account is added
+  ([Keys](docs/consumer-contract.md#keys)).
+
+The contract is the authoritative reference: every table, exactly which columns a consumer may write,
+the journal, and worked SQL for moving, deleting, sending, drafts, folders, calendars and contacts,
+and for testing a sign-in before adding an account.
+[MailVerdict](https://github.com/frederikberg/mail-verdict) is a complete consumer in Python.
 
 ## Run it
 
@@ -98,7 +104,9 @@ helm install postimap oci://ghcr.io/frederikberg/charts/postimap \
   --version <version> -f my-values.yaml
 ```
 
-PostgreSQL is external by design; the chart does not own a database lifecycle.
+PostgreSQL is external by design; the chart does not own a database lifecycle. The keeper comes with
+the chart of [MailVerdict](https://github.com/frederikberg/mail-verdict/tree/main/charts/mail-verdict)
+and has to run in the same namespace.
 [`charts/postimap/examples/cnpg-cluster.yaml`](charts/postimap/examples/cnpg-cluster.yaml) shows a
 CloudNativePG cluster with a separate application role, and
 [`examples/values-production.yaml`](charts/postimap/examples/values-production.yaml) points the
@@ -111,13 +119,20 @@ state and long-lived IMAP IDLE connections, and the chart's schema refuses anyth
 ### Containers without a cluster
 
 ```bash
-cp .prod.env.example .prod.env   # fill in real secrets
-podman compose --env-file .prod.env -f compose.yaml up -d
+cp .prod.env.example .prod.env   # a password for the database
+docker compose --env-file .prod.env up -d
 ```
+
+This starts PostIMAP, one copy of the keeper and PostgreSQL, and makes the secrets the services prove
+themselves to the keeper with. Your app joins the same network, mounts the volume `app-secret` at
+`/run/keeper` and speaks the
+[keeper's protocol](https://github.com/frederikberg/mail-verdict/blob/main/keeper/docs/protocol.md).
+To run MailVerdict, take its compose file instead: it has all of this in it.
 
 Health checks: `GET /healthz` (liveness — the process is up) and `GET /readyz` (readiness — the
 database is reachable and the orchestrator has started; a fresh deployment with no accounts yet,
-or one that is mid-retry, is correctly Ready).
+one that is mid-retry, or one whose people are all locked, is correctly Ready). Ask from outside the
+container: PostIMAP logs any process in it that it did not start.
 
 ## Configuration
 
@@ -132,9 +147,18 @@ truth for configuration. Three layers merge at startup, highest priority last:
 Secrets use `${VAR}` placeholders in the YAML, resolved from environment variables at startup:
 
 - `DB_PASSWORD` — PostgreSQL password
-- `ENCRYPTION_KEY` — 64 hex characters (AES-256-GCM). Optional: set it and PostIMAP encrypts
-  stored IMAP/SMTP credentials at rest when it starts each account; unset, they stay in the
-  plaintext format a consumer writes
+
+There is no key to configure and no setting that turns encryption off. The `keeper` section says
+where the keeper is and how PostIMAP proves itself to it: a secret both have as a file, or on
+Kubernetes the pod's own token.
+
+## Backups
+
+The database is all there is to back up. It opens with the keys of the people in it and with nothing
+you hold, so check that each of them has a way in. A dump may be loaded into another server: PostIMAP
+notices at its start that the journal came from elsewhere and begins it afresh, and readers compare
+their state with the tables once. Stop every copy of the keeper before going back to an older
+database: it refuses versions of a person's key older than the newest it has seen.
 
 ## Non-goals
 
@@ -144,8 +168,8 @@ Deliberately out of scope, to keep "dumb mirror plus outbox" the whole product:
 - Cross-folder message dedup — a `folder_id` + `imap_uid` row *is* the mirrored object; a server
   that duplicates a message across folders (Gmail's All Mail) gets mirrored faithfully, not
   collapsed
-- Server-side search beyond the `search_vector` tsvector column — semantic or embedding search is
-  a consumer concern
+- Search — the database holds nothing it could search in, so an index is the consumer's, encrypted
+  like the rest
 - POP3, JMAP
 - Recurrence expansion and scheduling (iTIP) — a `dav_objects` row is the resource as the server
   stores it, and invitations are the consumer's to send
@@ -165,7 +189,7 @@ Deliberately out of scope, to keep "dumb mirror plus outbox" the whole product:
 ## Built on PostIMAP
 
 [MailVerdict](https://github.com/frederikberg/mail-verdict) is a self-hosted mail client with an AI
-layer. It reads and writes mail, calendars and contacts through PostIMAP alone, without a single
+layer, and the home of the keeper. It reads and writes mail, calendars and contacts through PostIMAP alone, without a single
 IMAP or SMTP import of its own.
 
 ## License

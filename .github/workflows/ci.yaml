@@ -60,9 +60,15 @@ jobs:
         run: |
           helm template postimap charts/postimap \
             -f charts/postimap/examples/values-production.yaml \
-            --set podDisruptionBudget.enabled=true \
-            --set networkPolicy.enabled=true > /tmp/rendered.yaml
+            --set podDisruptionBudget.enabled=true > /tmp/rendered.yaml
           test -s /tmp/rendered.yaml
+      # The keeper compares the running pod with the template the chart publishes.
+      - name: The published shape is the pod the Deployment runs
+        run: |
+          yq -o=json 'select(.kind == "Deployment") | .spec.template.spec' /tmp/rendered.yaml | jq -S . > pod.json
+          yq 'select(.metadata.name == "postimap-shape") | .data."shapes.json"' /tmp/rendered.yaml | jq -S .sync.pod > shape.json
+          test -s pod.json
+          diff pod.json shape.json
       - name: Reject a replica count the service cannot support
         run: |
           if helm template postimap charts/postimap \
@@ -172,9 +178,47 @@ jobs:
           POSTIMAP_IMAP_TLS_REJECT_UNAUTHORIZED: 'false'
           POSTIMAP_TEST_KEEPER_IMAGE: postimap-keeper-ci
 
+  # The compose file as its README starts it, on the images of this checkout.
+  image:
+    name: Image builds and compose starts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: postimap:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build the keeper image
+        run: |
+          git clone --depth 1 --branch "$KEEPER_BRANCH" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
+          docker build -t keeper:ci "$RUNNER_TEMP/mail-verdict/keeper"
+      - name: Start it and wait until it is ready
+        run: |
+          cat > ci.compose.yaml <<'EOF'
+          services:
+            postimap: {image: "postimap:ci", pull_policy: never, ports: ["127.0.0.1:8090:8090"]}
+            keeper: {image: "keeper:ci", pull_policy: never}
+            keeper-secrets: {image: "keeper:ci", pull_policy: never}
+          EOF
+          cp .prod.env.example .prod.env
+          sed -i "s/^DB_PASSWORD=$/DB_PASSWORD=$(openssl rand -hex 32)/" .prod.env
+          compose="docker compose --env-file .prod.env -f compose.yaml -f ci.compose.yaml"
+          $compose up -d
+          for _ in $(seq 60); do
+            if curl -sf http://127.0.0.1:8090/readyz; then exit 0; fi
+            sleep 2
+          done
+          $compose logs
+          exit 1
+
   ci-ok:
     name: CI ok
-    needs: [lint-typecheck, chart, unit, integration, e2e, keeper]
+    needs: [lint-typecheck, chart, unit, integration, e2e, keeper, image]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -186,7 +230,8 @@ jobs:
             "${{ needs.unit.result }}" \
             "${{ needs.integration.result }}" \
             "${{ needs.e2e.result }}" \
-            "${{ needs.keeper.result }}"; do
+            "${{ needs.keeper.result }}" \
+            "${{ needs.image.result }}"; do
             if [ "$result" != "success" ]; then
               echo "A required job did not succeed: $result"
               exit 1

@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Server error texts are sealed; a readable `error_class` beside each says what kind of failure it was
 - Full-text and trigram search columns and indexes are gone, and with them the `pg_trgm` requirement
 - Updated mailparser (3.15.14).
+- The chart mounts a token for the keeper, publishes the pod's shape for it to check (`<fullname>-shape`), shows the pod's key on a port of its own, uses TLS to the database unless told otherwise (`databaseTls`), limits who reaches that port (`networkPolicy`), and runs under a user id of its own. `serviceAccount.automount` is gone: no token for the Kubernetes API is ever mounted
+- `compose.yaml` runs the keeper beside PostIMAP and makes the secrets the services prove themselves to it with
+- A role `postimap_app` that exists already is used as it is, so PostIMAP needs no `CREATEROLE` then
+
+### Removed
+- `ENCRYPTION_KEY`, and the chart's `secret.encryptionKey` and `existingSecretKeys.encryptionKey`: account passwords are encrypted with the account's key
+
+### Fixed
+- After a dump was loaded into another database server, no journal reader would have moved on: the numbers in it belong to the old server. PostIMAP begins such a journal afresh when it starts
 
 ## [1.13.7] - 2026-12-26
 
