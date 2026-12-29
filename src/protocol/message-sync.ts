@@ -1,13 +1,15 @@
 import type { ImapFlow } from "imapflow";
 import { type Kysely, sql } from "kysely";
 import type { Database } from "../db/schema.js";
-import { withSyncWriter } from "../db/writer.js";
+import { hashArray, withSyncWriter } from "../db/writer.js";
+import { type AccountSeal, LockedError } from "../keys/account-seal.js";
 import type { FlagChange } from "../sync/change-detector.js";
 import { throwIfAborted } from "../util/abort.js";
 import { createLogger } from "../util/logger.js";
 import { sanitizeNulBytesDeep } from "../util/sanitize.js";
 import { formatUidSet } from "../util/uid-set.js";
-import { parseMessage } from "./mime-parser.js";
+import { markColumns, sealKeywords } from "./flags.js";
+import { type ParsedAttachment, parseMessage } from "./mime-parser.js";
 import { resolveThreadId } from "./threading.js";
 
 const log = createLogger("message-sync");
@@ -16,6 +18,8 @@ export interface FetchAndStoreOptions {
   batchSize?: number;
   /** Marks these inserts as the initial full sync of a folder (see withSyncWriter). */
   backfill?: boolean;
+  /** The folder is being mirrored again after its UIDVALIDITY changed. */
+  replaying?: boolean;
   /**
    * Checked between every stored message. A large folder's fetch can run for tens of
    * seconds; without this, shutdown has nothing to interrupt until it finishes entirely.
@@ -59,7 +63,7 @@ const ENVELOPE_ONLY_FETCH_QUERY = {
 export async function fetchAndStoreMessages(
   client: ImapFlow,
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
   folderId: string,
   uids: number[],
   options: FetchAndStoreOptions = {},
@@ -113,12 +117,15 @@ export async function fetchAndStoreMessages(
       })) {
         throwIfAborted(options.signal);
         try {
-          const stored = await storeMessage(db, accountId, folderId, msg, {
+          await storeMessage(db, seal, folderId, msg, {
             backfill: options.backfill,
+            replaying: options.replaying,
             truncated: false,
           });
-          if (stored) storedCount++;
+          storedCount++;
         } catch (err) {
+          // Skipping the rest and recording the folder as caught up would lose this mail.
+          if (err instanceof LockedError) throw err;
           log.error({ err, uid: msg.uid, folderId }, "Failed to store message");
         }
       }
@@ -134,12 +141,15 @@ export async function fetchAndStoreMessages(
       })) {
         throwIfAborted(options.signal);
         try {
-          const stored = await storeMessage(db, accountId, folderId, msg, {
+          await storeMessage(db, seal, folderId, msg, {
             backfill: options.backfill,
+            replaying: options.replaying,
             truncated: true,
           });
-          if (stored) storedCount++;
+          storedCount++;
         } catch (err) {
+          // Skipping the rest and recording the folder as caught up would lose this mail.
+          if (err instanceof LockedError) throw err;
           log.error({ err, uid: msg.uid, folderId }, "Failed to store message");
         }
       }
@@ -150,185 +160,218 @@ export async function fetchAndStoreMessages(
   return storedCount;
 }
 
-/**
- * Store a single fetched message with parsed MIME content.
- *
- * `options.truncated` messages were fetched with {@link ENVELOPE_ONLY_FETCH_QUERY} --
- * `msg.source` is never present, so `rawSource` is naturally null and MIME parsing is
- * naturally skipped below without any extra branching. `is_truncated` records the reason
- * (oversized), rather than looking indistinguishable from a MIME parse failure.
- */
-async function storeMessage(
-  db: Kysely<Database>,
-  accountId: string,
-  folderId: string,
-  msg: import("imapflow").FetchMessageObject,
-  options: { backfill?: boolean; truncated?: boolean } = {},
-): Promise<boolean> {
-  const rawSource = msg.source ?? null;
-  const isTruncated = options.truncated ?? false;
+/** The first words a list shows under the subject. */
+const SNIPPET_LENGTH = 200;
 
-  // Parse MIME content from raw source
+function snippetOf(text: string | null): string {
+  if (!text) return "";
+  // Bounded before the white space is folded: a body can be megabytes, and what is cut off
+  // here is far behind the part that is kept unless the text is nothing but white space.
+  const folded = text.trimStart().slice(0, 20_000).replace(/\s+/g, " ").trimEnd();
+  return [...folded.slice(0, SNIPPET_LENGTH * 2)].slice(0, SNIPPET_LENGTH).join("");
+}
+
+/** Types whose files are compressed already, where another pass only costs time. */
+const COMPRESSED_TYPES =
+  /^(image\/(?!svg|bmp|tiff)|video\/|audio\/|application\/(zip|gzip|pdf|x-7z|x-rar|vnd\.openxmlformats))/i;
+
+type Fetched = import("imapflow").FetchMessageObject;
+
+/** A message with every column's content worked out, before anything is sealed. */
+async function readMessage(msg: Fetched) {
   let parsed: Awaited<ReturnType<typeof parseMessage>> | null = null;
-  if (rawSource) {
+  if (msg.source) {
     try {
-      parsed = await parseMessage(rawSource);
+      parsed = await parseMessage(msg.source);
     } catch (err) {
       log.warn({ err, uid: msg.uid }, "MIME parse failed, storing with envelope data only");
     }
   }
 
-  // Extract flags
+  // Prefer MIME-parsed data, fall back to the server's envelope. NUL bytes go from every
+  // text: a consumer that puts one of them into a text column could not store it.
+  const texts = sanitizeNulBytesDeep({
+    messageId: parsed?.messageId ?? msg.envelope?.messageId ?? null,
+    inReplyTo: parsed?.inReplyTo ?? msg.envelope?.inReplyTo ?? null,
+    references: parsed?.references ?? null,
+    envelope: {
+      subject: parsed?.subject ?? msg.envelope?.subject ?? null,
+      from: parsed?.from ?? msg.envelope?.from?.[0]?.address ?? null,
+      to: parsed?.to ?? extractEnvelopeAddrs(msg.envelope?.to),
+      cc: parsed?.cc ?? extractEnvelopeAddrs(msg.envelope?.cc),
+      bcc: parsed?.bcc ?? extractEnvelopeAddrs(msg.envelope?.bcc),
+      reply_to: parsed?.replyTo ?? msg.envelope?.replyTo?.[0]?.address ?? null,
+      snippet: snippetOf(parsed?.bodyText ?? null),
+    },
+    bodyText: parsed?.bodyText ?? null,
+    bodyHtml: parsed?.bodyHtml ?? null,
+    rawHeaders: parsed?.rawHeaders ?? null,
+  });
+  return {
+    ...texts,
+    receivedAt: parsed?.receivedAt ?? (msg.internalDate ? new Date(msg.internalDate) : null),
+    attachments: parsed?.attachments ?? [],
+  };
+}
+
+/** The content columns of a message, sealed, with their hashes and digest. */
+function sealContent(
+  seal: AccountSeal,
+  msg: Fetched,
+  content: Awaited<ReturnType<typeof readMessage>>,
+  truncated: boolean,
+) {
+  const source = msg.source ?? null;
+  return {
+    message_id: seal.sealText("message.message_id", content.messageId),
+    message_id_hash:
+      content.messageId === null ? null : seal.hash("message.message_id", content.messageId),
+    in_reply_to: seal.sealText("message.in_reply_to", content.inReplyTo),
+    references: seal.sealList("message.references", content.references),
+    envelope: seal.sealJson("message.envelope", content.envelope),
+    body_text: seal.sealText("message.body_text", content.bodyText),
+    body_html: seal.sealText("message.body_html", content.bodyHtml),
+    raw_headers: content.rawHeaders
+      ? seal.sealJson("message.raw_headers", content.rawHeaders)
+      : null,
+    raw_source: source ? seal.seal("message.raw_source", source) : null,
+    raw_source_digest: source ? seal.digest("message.raw_source", source) : null,
+    received_at: content.receivedAt,
+    size_bytes: msg.size ?? null,
+    is_truncated: truncated,
+  };
+}
+
+function sealAttachment(seal: AccountSeal, att: ParsedAttachment) {
+  return {
+    filename: seal.sealText("attachment.filename", att.filename),
+    content_type: att.contentType,
+    content_id: seal.sealText("attachment.content_id", att.contentId),
+    is_inline: att.isInline,
+    size_bytes: att.size,
+    data: seal.seal("attachment.data", att.data, !COMPRESSED_TYPES.test(att.contentType)),
+    data_digest: seal.digest("attachment.data", att.data),
+  };
+}
+
+/**
+ * Store a single fetched message with parsed MIME content.
+ *
+ * `options.truncated` messages were fetched with {@link ENVELOPE_ONLY_FETCH_QUERY} --
+ * `msg.source` is never present, so there is no raw source and nothing to parse.
+ * `is_truncated` records the reason (oversized), rather than looking indistinguishable from
+ * a MIME parse failure.
+ *
+ * Everything is sealed before the transaction opens, so that none stays open while a large
+ * message is encrypted.
+ */
+async function storeMessage(
+  db: Kysely<Database>,
+  seal: AccountSeal,
+  folderId: string,
+  msg: Fetched,
+  options: { backfill?: boolean; replaying?: boolean; truncated: boolean },
+): Promise<void> {
   const flags = msg.flags ?? new Set<string>();
-  const isSeen = flags.has("\\Seen");
-  const isFlagged = flags.has("\\Flagged");
-  const isAnswered = flags.has("\\Answered");
-  const isDraft = flags.has("\\Draft");
-  const isDeleted = flags.has("\\Deleted");
+  const content = await readMessage(msg);
+  const msgKey = seal.msgKey({
+    messageId: content.messageId,
+    from: content.envelope.from,
+    subject: content.envelope.subject,
+    receivedAt: content.receivedAt,
+    sizeBytes: msg.size ?? null,
+  });
 
-  // Extract keywords (non-system flags)
-  const systemFlags = new Set([
-    "\\Seen",
-    "\\Flagged",
-    "\\Answered",
-    "\\Draft",
-    "\\Deleted",
-    "\\Recent",
-  ]);
-  const keywords = sanitizeNulBytesDeep([...flags].filter((f) => !systemFlags.has(f)));
+  const existing = await db
+    .selectFrom("messages")
+    .select(["id", "msg_key", "raw_source_digest", "is_truncated"])
+    .where("folder_id", "=", folderId)
+    .where("imap_uid", "=", String(msg.uid))
+    .executeTakeFirst();
 
-  // Determine fields: prefer MIME-parsed data, fall back to envelope. A NUL byte in any of
-  // these breaks the insert below outright -- PostgreSQL has no way to represent one in a
-  // text value -- so every text-shaped field is sanitized here, at the point message
-  // content becomes these variables, regardless of which path (parsed or envelope-only
-  // fallback) produced it.
-  const messageId = sanitizeNulBytesDeep(parsed?.messageId ?? msg.envelope?.messageId ?? null);
-  const subject = sanitizeNulBytesDeep(parsed?.subject ?? msg.envelope?.subject ?? null);
-  const from = sanitizeNulBytesDeep(parsed?.from ?? msg.envelope?.from?.[0]?.address ?? null);
-  const toAddrs = sanitizeNulBytesDeep(parsed?.to ?? extractEnvelopeAddrs(msg.envelope?.to));
-  const ccAddrs = sanitizeNulBytesDeep(parsed?.cc ?? extractEnvelopeAddrs(msg.envelope?.cc));
-  const bccAddrs = sanitizeNulBytesDeep(parsed?.bcc ?? extractEnvelopeAddrs(msg.envelope?.bcc));
-  const replyTo = sanitizeNulBytesDeep(
-    parsed?.replyTo ?? msg.envelope?.replyTo?.[0]?.address ?? null,
-  );
-  const inReplyTo = sanitizeNulBytesDeep(parsed?.inReplyTo ?? msg.envelope?.inReplyTo ?? null);
-  const references = sanitizeNulBytesDeep(parsed?.references ?? null);
-  const bodyText = sanitizeNulBytesDeep(parsed?.bodyText ?? null);
-  const bodyHtml = sanitizeNulBytesDeep(parsed?.bodyHtml ?? null);
-  const rawHeaders = sanitizeNulBytesDeep(parsed?.rawHeaders ?? null);
-  const receivedAt = parsed?.receivedAt ?? (msg.internalDate ? new Date(msg.internalDate) : null);
+  // The bytes a UID names never change, so a row that has them needs its marks only. What
+  // can differ is how much was copied: the size limit moved since.
+  const mirrored =
+    existing !== undefined &&
+    existing.is_truncated === options.truncated &&
+    existing.msg_key.equals(msgKey) &&
+    (existing.raw_source_digest === null) === !msg.source;
 
+  const { keywords, hashes } = sealKeywords(seal, flags);
+  const marks = {
+    ...markColumns(flags),
+    modseq: msg.modseq ? String(msg.modseq) : null,
+    expunged_at: null,
+    // Sealed again these are other bytes, and the row would count as changed.
+    keywords: sql<Buffer | null>`CASE WHEN messages.keywords_hashes = ${hashArray(hashes)}
+      THEN messages.keywords ELSE ${keywords}::bytea END`,
+    keywords_hashes: hashArray(hashes),
+  };
+  if (mirrored) {
+    await withSyncWriter(
+      db,
+      (trx) => trx.updateTable("messages").set(marks).where("id", "=", existing.id).execute(),
+      { backfill: options.backfill },
+    );
+    return;
+  }
+
+  const columns = {
+    ...sealContent(seal, msg, content, options.truncated),
+    msg_key: msgKey,
+  };
+  const ancestors = [...(content.references ?? [])].reverse();
+  if (content.inReplyTo) ancestors.push(content.inReplyTo);
+  const ancestorHashes = ancestors.map((id) => seal.hash("message.message_id", id));
+  const attachments = content.attachments.map((att) => sealAttachment(seal, att));
+
+  const replay = options.replaying === true && (await wasHeld(db, folderId, msgKey));
   await withSyncWriter(
     db,
     async (trx) => {
-      // A re-synced message keeps its existing thread_id; only a genuinely new row gets
-      // one resolved. This lookup doubles as the message row id fetch attachments need
-      // below, replacing what used to be a second SELECT after the upsert.
-      const existing = await trx
-        .selectFrom("messages")
-        .select(["id", "thread_id"])
-        .where("folder_id", "=", folderId)
-        .where("imap_uid", "=", String(msg.uid))
-        .executeTakeFirst();
-
-      const threadId =
-        existing?.thread_id ?? (await resolveThreadId(trx, accountId, references, inReplyTo));
-
-      // UPSERT: ON CONFLICT (folder_id, imap_uid) DO UPDATE
-      const upserted = await trx
+      const stored = await trx
         .insertInto("messages")
         .values({
-          account_id: accountId,
+          ...columns,
+          ...marks,
+          account_id: seal.accountId,
           folder_id: folderId,
           imap_uid: String(msg.uid),
-          message_id: messageId,
-          thread_id: threadId,
-          subject,
-          from_addr: from,
-          to_addrs: toAddrs,
-          cc_addrs: ccAddrs,
-          bcc_addrs: bccAddrs,
-          reply_to: replyTo,
-          in_reply_to: inReplyTo,
-          references: references,
-          body_text: bodyText,
-          body_html: bodyHtml,
-          raw_headers: rawHeaders,
-          raw_source: rawSource,
-          received_at: receivedAt,
-          size_bytes: msg.size ?? null,
-          modseq: msg.modseq ? String(msg.modseq) : null,
-          is_seen: isSeen,
-          is_flagged: isFlagged,
-          is_answered: isAnswered,
-          is_draft: isDraft,
-          is_deleted: isDeleted,
+          // A re-synced message keeps its thread_id; only a new row gets one resolved.
+          thread_id: await resolveThreadId(trx, seal.accountId, ancestorHashes),
           keywords,
-          expunged_at: null,
-          is_truncated: isTruncated,
         })
         .onConflict((oc) =>
-          oc.columns(["folder_id", "imap_uid"]).doUpdateSet({
-            message_id: messageId,
-            subject,
-            from_addr: from,
-            to_addrs: toAddrs,
-            cc_addrs: ccAddrs,
-            bcc_addrs: bccAddrs,
-            reply_to: replyTo,
-            in_reply_to: inReplyTo,
-            references: references,
-            body_text: bodyText,
-            body_html: bodyHtml,
-            raw_headers: rawHeaders,
-            raw_source: rawSource,
-            received_at: receivedAt,
-            size_bytes: msg.size ?? null,
-            modseq: msg.modseq ? String(msg.modseq) : null,
-            is_seen: isSeen,
-            is_flagged: isFlagged,
-            is_answered: isAnswered,
-            is_draft: isDraft,
-            is_deleted: isDeleted,
-            keywords,
-            expunged_at: null,
-            is_truncated: isTruncated,
-          }),
+          oc.columns(["folder_id", "imap_uid"]).doUpdateSet({ ...columns, ...marks }),
         )
-        .returning(["id"])
+        .returning("id")
         .executeTakeFirstOrThrow();
 
-      const messageRowId = existing?.id ?? upserted.id;
-
-      // Store attachments if parsed. A message re-synced into truncated form (its size
-      // limit lowered since the last full sync) drops whatever attachments an earlier,
-      // untruncated sync stored -- they'd otherwise dangle off a row that now claims to
-      // carry no attachment content.
-      if (parsed?.attachments && parsed.attachments.length > 0) {
-        // Delete existing attachments before re-inserting
-        await trx.deleteFrom("attachments").where("message_id", "=", messageRowId).execute();
-
-        for (const att of parsed.attachments) {
-          await trx
-            .insertInto("attachments")
-            .values({
-              message_id: messageRowId,
-              filename: att.filename,
-              content_type: att.contentType,
-              content_id: att.contentId,
-              size_bytes: att.size,
-              data: att.data,
-            })
-            .execute();
-        }
-      } else if (isTruncated) {
-        await trx.deleteFrom("attachments").where("message_id", "=", messageRowId).execute();
+      // A message re-synced into truncated form drops whatever attachments an earlier,
+      // untruncated sync stored: they would dangle off a row that claims to carry none.
+      if (existing) {
+        await trx.deleteFrom("attachments").where("message_id", "=", stored.id).execute();
+      }
+      for (const attachment of attachments) {
+        await trx
+          .insertInto("attachments")
+          .values({ ...attachment, message_id: stored.id })
+          .execute();
       }
     },
-    { backfill: options.backfill },
+    { backfill: options.backfill, replay },
   );
+}
 
-  return true;
+/** Whether the folder held this message before the server renumbered it. */
+async function wasHeld(db: Kysely<Database>, folderId: string, msgKey: Buffer): Promise<boolean> {
+  const row = await db
+    .selectFrom("folder_replays")
+    .select("folder_id")
+    .where("folder_id", "=", folderId)
+    .where("msg_key", "=", msgKey)
+    .executeTakeFirst();
+  return row !== undefined;
 }
 
 /** Extract address strings from ImapFlow envelope address objects */
@@ -347,6 +390,7 @@ function extractEnvelopeAddrs(
  */
 export async function updateFlags(
   db: Kysely<Database>,
+  seal: AccountSeal,
   folderId: string,
   flagChanges: FlagChange[],
 ): Promise<void> {
@@ -354,56 +398,34 @@ export async function updateFlags(
 
   await withSyncWriter(db, async (trx) => {
     for (const change of flagChanges) {
-      const isSeen = change.flags.has("\\Seen");
-      const isFlagged = change.flags.has("\\Flagged");
-      const isAnswered = change.flags.has("\\Answered");
-      const isDraft = change.flags.has("\\Draft");
-      const isDeleted = change.flags.has("\\Deleted");
-
-      const systemFlags = new Set([
-        "\\Seen",
-        "\\Flagged",
-        "\\Answered",
-        "\\Draft",
-        "\\Deleted",
-        "\\Recent",
-      ]);
-      const keywords = [...change.flags].filter((f) => !systemFlags.has(f));
+      const marks = markColumns(change.flags);
+      const { keywords, hashes } = sealKeywords(seal, change.flags);
       const modseq = change.modseq ? String(change.modseq) : undefined;
 
       await trx
         .updateTable("messages")
         .set({
-          is_seen: isSeen,
-          is_flagged: isFlagged,
-          is_answered: isAnswered,
-          is_draft: isDraft,
-          is_deleted: isDeleted,
-          keywords,
+          ...marks,
+          keywords: sql<Buffer | null>`CASE WHEN keywords_hashes = ${hashArray(hashes)}
+            THEN keywords ELSE ${keywords}::bytea END`,
+          keywords_hashes: hashArray(hashes),
           modseq,
         })
         .where("folder_id", "=", folderId)
         .where("imap_uid", "=", String(change.uid))
         // A redelivered "change" the stored row already reflects costs no write -- a stale
-        // CHANGEDSINCE baseline (see change-detector.ts) used to redeliver the exact same
-        // batch every cycle, and without this guard every redelivery still rewrote the row:
-        // a fresh tuple, updated_at bumped unconditionally (messages_set_updated_at has no
-        // column list), every UPDATE-OF trigger on the table re-running for nothing. A
-        // modseq that genuinely advanced still writes even with flags unchanged -- a flag
-        // this table doesn't track (e.g. \Recent) can bump it, and it feeds outbound's
-        // UNCHANGEDSINCE guard (flag-sync.ts), which must never see a stale value.
+        // CHANGEDSINCE baseline (see change-detector.ts) can redeliver the exact same batch
+        // every cycle. A modseq that genuinely advanced still writes even with flags
+        // unchanged: a flag this table doesn't track (e.g. \Recent) can bump it, and a later
+        // delta is read against it.
         .where((eb) =>
           eb.or([
-            eb("is_seen", "is distinct from", isSeen),
-            eb("is_flagged", "is distinct from", isFlagged),
-            eb("is_answered", "is distinct from", isAnswered),
-            eb("is_draft", "is distinct from", isDraft),
-            eb("is_deleted", "is distinct from", isDeleted),
-            // A plain array value here is parsed as a value LIST (IN-clause shape), which
-            // for an empty keywords array compiles to the empty tuple `()` -- a syntax
-            // error, not a comparison. sql.val() forces it through the single-value path
-            // instead, the same one a scalar column takes.
-            eb("keywords", "is distinct from", sql.val(keywords)),
+            eb("is_seen", "is distinct from", marks.is_seen),
+            eb("is_flagged", "is distinct from", marks.is_flagged),
+            eb("is_answered", "is distinct from", marks.is_answered),
+            eb("is_draft", "is distinct from", marks.is_draft),
+            eb("is_deleted", "is distinct from", marks.is_deleted),
+            eb("keywords_hashes", "is distinct from", hashArray(hashes)),
             ...(modseq !== undefined ? [eb("modseq", "is distinct from", modseq)] : []),
           ]),
         )
@@ -437,17 +459,35 @@ export async function expungeMessages(
 }
 
 /**
- * Hard-delete every message row for a folder (attachments cascade).
- *
- * Used exclusively on a UIDVALIDITY change: the server has renumbered UIDs, so an
+ * Start a folder over after its UIDVALIDITY changed: the server has renumbered UIDs, so an
  * existing row's imap_uid no longer identifies the same message. Continuing to upsert by
  * (folder_id, imap_uid) would silently rewrite an unrelated row's content -- and its id,
- * which a consumer may have foreign keys pointing at -- onto a completely different
- * email. Wiping the folder and refetching from scratch is the only way to keep row
- * identity meaning what it says.
+ * which a consumer may hold on to -- onto a completely different email.
+ *
+ * One transaction removes the rows, remembers which messages they were, and records the new
+ * numbering. Whatever interrupts the copy that follows, the next one still knows which of
+ * the folder's mail is old and which arrived in the meantime.
  */
-export async function resetFolderMessages(db: Kysely<Database>, folderId: string): Promise<void> {
-  await withSyncWriter(db, (trx) =>
-    trx.deleteFrom("messages").where("folder_id", "=", folderId).execute(),
+export async function resetFolderMessages(
+  db: Kysely<Database>,
+  folderId: string,
+  uidValidity: bigint,
+): Promise<void> {
+  await withSyncWriter(
+    db,
+    async (trx) => {
+      await sql`
+        INSERT INTO folder_replays (folder_id, msg_key)
+        SELECT DISTINCT folder_id, msg_key FROM messages WHERE folder_id = ${folderId}
+        ON CONFLICT DO NOTHING
+      `.execute(trx);
+      await trx.deleteFrom("messages").where("folder_id", "=", folderId).execute();
+      await trx
+        .updateTable("folders")
+        .set({ uidvalidity: String(uidValidity), uidnext: null, highestmodseq: null })
+        .where("id", "=", folderId)
+        .execute();
+    },
+    { replay: true },
   );
 }

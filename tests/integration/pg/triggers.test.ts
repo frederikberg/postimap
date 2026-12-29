@@ -7,6 +7,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -35,21 +37,11 @@ beforeEach(async () => {
   folderId = randomUUID();
   messageId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'trigger-test', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, from_addr)
-    VALUES (${messageId}, ${accountId}, ${folderId}, '100', 'Test Subject', 'from@test.local')
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "100", subject: "Test Subject", from_addr: "from@test.local" }))}`;
 });
 
 /** Runs `fn` inside a transaction tagged as a sync-engine write, mirroring withSyncWriter. */
@@ -58,6 +50,24 @@ async function asSyncWriter(fn: (tx: postgres.TransactionSql) => Promise<void>):
     await tx`SET LOCAL postimap.writer = 'sync'`;
     await fn(tx);
   });
+}
+
+/** The two columns a consumer writes together to set a message's keywords. */
+function tagged(...words: string[]) {
+  const seal = sealOf(accountId);
+  return pgSql({
+    keywords: seal.sealList("message.keywords", words),
+    keywords_hashes: seal.keywordHashes(words),
+  });
+}
+
+/** The keyword a queue entry is about: the one of its sealed list that has its hash. */
+function keywordIn(payload: { keyword_hash: string; keywords: string }): string | undefined {
+  const seal = sealOf(accountId);
+  const words = seal.openJson<string[]>("message.keywords", Buffer.from(payload.keywords, "hex"));
+  return words.find(
+    (word) => seal.keywordHashes([word])[0].toString("hex") === payload.keyword_hash,
+  );
 }
 
 describe("PG trigger: flag changes -> sync_queue", () => {
@@ -124,46 +134,44 @@ describe("PG trigger: flag changes -> sync_queue", () => {
 });
 
 describe("PG trigger: custom keyword changes -> per-keyword sync_queue entries", () => {
-  test("adding a keyword enqueues flag_add with {flag: <keyword>}", async () => {
-    await pgSql`UPDATE messages SET keywords = ARRAY['$Important'] WHERE id = ${messageId}`;
+  test("adding a keyword enqueues flag_add with the keyword", async () => {
+    await pgSql`UPDATE messages SET ${tagged("$Important")} WHERE id = ${messageId}`;
 
     const rows = await pgSql`
       SELECT action, payload FROM sync_queue WHERE message_id = ${messageId}
     `;
     expect(rows).toHaveLength(1);
     expect(rows[0].action).toBe("flag_add");
-    expect(rows[0].payload).toEqual({ flag: "$Important" });
+    expect(keywordIn(rows[0].payload)).toBe("$Important");
   });
 
-  test("removing a keyword enqueues flag_remove with {flag: <keyword>}", async () => {
+  test("removing a keyword enqueues flag_remove with the keyword", async () => {
     await asSyncWriter(async (tx) => {
-      await tx`UPDATE messages SET keywords = ARRAY['$Important', 'custom-label'] WHERE id = ${messageId}`;
+      await tx`UPDATE messages SET ${tagged("$Important", "custom-label")} WHERE id = ${messageId}`;
     });
 
-    await pgSql`UPDATE messages SET keywords = ARRAY['custom-label'] WHERE id = ${messageId}`;
+    await pgSql`UPDATE messages SET ${tagged("custom-label")} WHERE id = ${messageId}`;
 
     const rows = await pgSql`
       SELECT action, payload FROM sync_queue WHERE message_id = ${messageId}
     `;
     expect(rows).toHaveLength(1);
     expect(rows[0].action).toBe("flag_remove");
-    expect(rows[0].payload).toEqual({ flag: "$Important" });
+    expect(keywordIn(rows[0].payload)).toBe("$Important");
   });
 
   test("adding and removing keywords in one UPDATE enqueues one entry per changed keyword, unchanged ones untouched", async () => {
     await asSyncWriter(async (tx) => {
-      await tx`UPDATE messages SET keywords = ARRAY['keep', 'drop-me'] WHERE id = ${messageId}`;
+      await tx`UPDATE messages SET ${tagged("keep", "drop-me")} WHERE id = ${messageId}`;
     });
 
-    await pgSql`UPDATE messages SET keywords = ARRAY['keep', 'add-me'] WHERE id = ${messageId}`;
+    await pgSql`UPDATE messages SET ${tagged("keep", "add-me")} WHERE id = ${messageId}`;
 
     const rows = await pgSql`
       SELECT action, payload FROM sync_queue WHERE message_id = ${messageId} ORDER BY created_at
     `;
     expect(rows).toHaveLength(2);
-    const byFlag = Object.fromEntries(
-      rows.map((r: { action: string; payload: { flag: string } }) => [r.payload.flag, r.action]),
-    );
+    const byFlag = Object.fromEntries(rows.map((r) => [keywordIn(r.payload), r.action]));
     expect(byFlag["add-me"]).toBe("flag_add");
     expect(byFlag["drop-me"]).toBe("flag_remove");
     expect(byFlag.keep).toBeUndefined();
@@ -171,7 +179,7 @@ describe("PG trigger: custom keyword changes -> per-keyword sync_queue entries",
 
   test("keyword change inside a sync-writer transaction does NOT enqueue", async () => {
     await asSyncWriter(async (tx) => {
-      await tx`UPDATE messages SET keywords = ARRAY['$Label'] WHERE id = ${messageId}`;
+      await tx`UPDATE messages SET ${tagged("$Label")} WHERE id = ${messageId}`;
     });
 
     const rows = await pgSql`SELECT * FROM sync_queue WHERE message_id = ${messageId}`;
@@ -236,10 +244,7 @@ describe("PG trigger: writer GUC loop guard", () => {
 describe("PG trigger: folder_id change -> sync_queue MOVE", () => {
   test("UPDATE folder_id creates a MOVE entry carrying the old folder and old imap_uid", async () => {
     const newFolderId = randomUUID();
-    await pgSql`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${newFolderId}, ${accountId}, 'Archive', 'Archive')
-    `;
+    await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: newFolderId, account_id: accountId, imap_name: "Archive", display_name: "Archive" }))}`;
 
     await pgSql`UPDATE messages SET folder_id = ${newFolderId} WHERE id = ${messageId}`;
 
@@ -258,10 +263,7 @@ describe("PG trigger: folder_id change -> sync_queue MOVE", () => {
 
   test("optimistic move: app sets imap_uid NULL alongside folder_id, old_imap_uid is still captured", async () => {
     const newFolderId = randomUUID();
-    await pgSql`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${newFolderId}, ${accountId}, 'Archive', 'Archive')
-    `;
+    await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: newFolderId, account_id: accountId, imap_name: "Archive", display_name: "Archive" }))}`;
 
     await pgSql`
       UPDATE messages SET folder_id = ${newFolderId}, imap_uid = NULL WHERE id = ${messageId}
@@ -276,10 +278,7 @@ describe("PG trigger: folder_id change -> sync_queue MOVE", () => {
     // NULL never collides under the unique constraint -- a second pending move into the
     // same folder must not violate (folder_id, imap_uid) uniqueness.
     const messageId2 = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid)
-      VALUES (${messageId2}, ${accountId}, ${folderId}, '101')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId2, account_id: accountId, folder_id: folderId, imap_uid: "101" }))}`;
     await expect(
       pgSql`UPDATE messages SET folder_id = ${newFolderId}, imap_uid = NULL WHERE id = ${messageId2}`,
     ).resolves.toBeDefined();
@@ -287,10 +286,7 @@ describe("PG trigger: folder_id change -> sync_queue MOVE", () => {
 
   test("folder_id change inside a sync-writer transaction does NOT enqueue", async () => {
     const newFolderId = randomUUID();
-    await pgSql`
-      INSERT INTO folders (id, account_id, imap_name, display_name)
-      VALUES (${newFolderId}, ${accountId}, 'Sent', 'Sent')
-    `;
+    await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: newFolderId, account_id: accountId, imap_name: "Sent", display_name: "Sent" }))}`;
 
     await asSyncWriter(async (tx) => {
       await tx`UPDATE messages SET folder_id = ${newFolderId} WHERE id = ${messageId}`;
@@ -363,20 +359,23 @@ describe("PG trigger: folder counters (delta formulation)", () => {
   beforeEach(async () => {
     folderA = randomUUID();
     folderB = randomUUID();
-    await pgSql`
-      INSERT INTO folders (id, account_id, imap_name) VALUES
-        (${folderA}, ${accountId}, 'A'), (${folderB}, ${accountId}, 'B')
-    `;
+    await pgSql`INSERT INTO folders ${pgSql(
+      sealRows("folders", [
+        { id: folderA, account_id: accountId, imap_name: "A" },
+        { id: folderB, account_id: accountId, imap_name: "B" },
+      ]),
+    )}`;
 
     m1 = randomUUID();
     m2 = randomUUID();
     m3 = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, is_seen) VALUES
-        (${m1}, ${accountId}, ${folderA}, '1', false),
-        (${m2}, ${accountId}, ${folderA}, '2', false),
-        (${m3}, ${accountId}, ${folderA}, '3', true)
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(
+      sealRows("messages", [
+        { id: m1, account_id: accountId, folder_id: folderA, imap_uid: "1", is_seen: false },
+        { id: m2, account_id: accountId, folder_id: folderA, imap_uid: "2", is_seen: false },
+        { id: m3, account_id: accountId, folder_id: folderA, imap_uid: "3", is_seen: true },
+      ]),
+    )}`;
     await expectCountsMatch(folderA);
   });
 

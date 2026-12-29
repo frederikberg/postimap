@@ -21,6 +21,7 @@ export type ErrorClass =
   | "not_found"
   | "conflict"
   | "too_large"
+  | "unconfirmed"
   | "internal";
 
 /** One mailbox. */
@@ -98,6 +99,12 @@ export interface MessageTable {
   expunged_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
+}
+
+/** The messages a renumbered folder held, until it is mirrored again. */
+export interface FolderReplayTable {
+  folder_id: string;
+  msg_key: BlindHash;
 }
 
 /** One attachment of a message. */
@@ -397,6 +404,7 @@ export interface Database {
   folders: FolderTable;
   messages: MessageTable;
   attachments: AttachmentTable;
+  folder_replays: FolderReplayTable;
   sync_queue: SyncQueueTable;
   sync_state: SyncStateTable;
   sync_audit: SyncAuditTable;

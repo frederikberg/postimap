@@ -11,6 +11,8 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
+import { sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -31,6 +33,7 @@ function makeProcessor(batchSize?: number): OutboundProcessor {
     60_000,
     60_000,
     5,
+    sealOf,
     batchSize,
   );
 }
@@ -43,10 +46,7 @@ async function createIsolatedFolder(name: string): Promise<{ folderId: string; i
     await setupClient.logout();
   }
   const folderId = randomUUID();
-  await ctx.pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name)
-    VALUES (${folderId}, ${ctx.accountId}, ${name}, ${name})
-  `;
+  await ctx.pgSql`INSERT INTO folders ${ctx.pgSql(sealRow("folders", { id: folderId, account_id: ctx.accountId, imap_name: name, display_name: name }))}`;
   return { folderId, imapName: name };
 }
 
@@ -121,7 +121,12 @@ describe("E2E: outbound queue at scale", () => {
     await appendBulkMessages(directClient, imapName, MESSAGE_COUNT, []);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const synced = await inbound.fullSync(folderId, imapName);
     expect(synced.newMessages).toBe(MESSAGE_COUNT);
 
@@ -184,7 +189,12 @@ describe("E2E: outbound queue at scale", () => {
     await appendBulkMessages(directClient, sourceName, MESSAGE_COUNT, []);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const synced = await inbound.fullSync(sourceId, sourceName);
     expect(synced.newMessages).toBe(MESSAGE_COUNT);
 
@@ -223,7 +233,12 @@ describe("E2E: outbound queue at scale", () => {
     await appendBulkMessages(directClient, sourceName, MESSAGE_COUNT, []);
     await directClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     const synced = await inbound.fullSync(sourceId, sourceName);
     expect(synced.newMessages).toBe(MESSAGE_COUNT);
 

@@ -1,6 +1,7 @@
 import type { Kysely } from "kysely";
 import type { Database } from "../db/schema.js";
 import { withSyncWriter } from "../db/writer.js";
+import type { AccountSeal, Domain } from "../keys/account-seal.js";
 import { createLogger } from "../util/logger.js";
 import type { CollectionEntry, CollectionKind, DavClient } from "./client.js";
 import { getPendingPropCollections } from "./loop-guard.js";
@@ -77,14 +78,27 @@ export interface ServerCollectionState {
  */
 export async function reconcileCollections(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
   discovered: DiscoveredCollection[],
 ): Promise<Map<string, ServerCollectionState>> {
-  const existing = await db
+  const accountId = seal.accountId;
+  const stored = await db
     .selectFrom("dav_collections")
-    .select(["id", "href", "kind", "slug", "deleted_at"])
+    .select(["id", "href", "kind", "slug", "display_name", "description", "deleted_at"])
     .where("account_id", "=", accountId)
     .execute();
+  const existing = stored.map((row) => ({
+    ...row,
+    href: seal.openText("dav_collection.href", row.href),
+    slug: seal.openText("dav_collection.slug", row.slug),
+  }));
+  const hrefColumns = (href: string) => ({
+    href: seal.sealText("dav_collection.href", href),
+    href_hash: seal.hash("dav_collection.href", href),
+  });
+  /** The stored value where it says the same already: sealed again it would count as changed. */
+  const keep = (domain: Domain, before: Buffer | null, now: string | null) =>
+    seal.openText(domain, before) === now ? before : seal.sealText(domain, now);
   const byHref = new Map(existing.filter((e) => e.href).map((e) => [e.href as string, e]));
   const unplaced = existing.filter((e) => !e.href && !e.deleted_at);
   const propsPending = await getPendingPropCollections(db, accountId);
@@ -94,12 +108,12 @@ export async function reconcileCollections(
   for (const d of discovered) {
     seenHrefs.add(d.href);
     const state = { syncToken: d.syncToken, ctag: d.ctag };
-    const serverProps = {
-      display_name: d.displayName,
-      color: d.color,
-      description: d.description,
-    };
     const row = byHref.get(d.href);
+    const serverProps = {
+      display_name: keep("dav_collection.display_name", row?.display_name ?? null, d.displayName),
+      color: d.color,
+      description: keep("dav_collection.description", row?.description ?? null, d.description),
+    };
 
     if (row) {
       await withSyncWriter(db, (trx) =>
@@ -126,7 +140,7 @@ export async function reconcileCollections(
         trx
           .updateTable("dav_collections")
           .set({
-            href: d.href,
+            ...hrefColumns(d.href),
             supported_components: d.supportedComponents.length > 0 ? d.supportedComponents : null,
             read_only: d.readOnly,
             sync_tier: d.tier,
@@ -136,7 +150,7 @@ export async function reconcileCollections(
       );
       unplaced.splice(unplaced.indexOf(adoptable), 1);
       serverState.set(adoptable.id, state);
-      log.info({ accountId, href: d.href, collectionId: adoptable.id }, "Adopted a collection");
+      log.info({ accountId, collectionId: adoptable.id }, "Adopted a collection");
       continue;
     }
 
@@ -146,8 +160,8 @@ export async function reconcileCollections(
         .values({
           account_id: accountId,
           kind: d.kind,
-          href: d.href,
-          slug,
+          ...hrefColumns(d.href),
+          slug: seal.sealText("dav_collection.slug", slug),
           ...serverProps,
           supported_components: d.supportedComponents.length > 0 ? d.supportedComponents : null,
           read_only: d.readOnly,
@@ -158,7 +172,7 @@ export async function reconcileCollections(
     );
     serverState.set(inserted.id, state);
     log.info(
-      { accountId, href: d.href, kind: d.kind, tier: d.tier },
+      { accountId, collectionId: inserted.id, kind: d.kind, tier: d.tier },
       "Discovered a new collection",
     );
   }

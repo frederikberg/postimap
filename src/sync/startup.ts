@@ -9,11 +9,22 @@ export async function startupRecovery(db: Kysely<Database>): Promise<void> {
   // Reset entries that were mid-flight when the process crashed
   const result = await db
     .updateTable("sync_queue")
-    .set({ status: "pending", error: "Reset on startup (process restart)" })
+    .set({ status: "pending" })
     .where("status", "=", "processing")
     .executeTakeFirst();
 
   log.info({ resetCount: result.numUpdatedRows }, "Startup recovery: reset processing entries");
+
+  const davResult = await db
+    .updateTable("dav_sync_queue")
+    .set({ status: "pending" })
+    .where("status", "=", "processing")
+    .executeTakeFirst();
+
+  log.info(
+    { resetCount: davResult.numUpdatedRows },
+    "Startup recovery: reset processing DAV entries",
+  );
 
   // Same for outbox rows -- a crash between claim and completion must not strand a send
   // or draft in 'processing' forever. Tagged as a sync-engine write so the resulting
@@ -21,7 +32,7 @@ export async function startupRecovery(db: Kysely<Database>): Promise<void> {
   const outboxResult = await withSyncWriter(db, (trx) =>
     trx
       .updateTable("outbox")
-      .set({ status: "pending", error: "Reset on startup (process restart)" })
+      .set({ status: "pending" })
       .where("status", "=", "processing")
       .executeTakeFirst(),
   );

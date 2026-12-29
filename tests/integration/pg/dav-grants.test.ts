@@ -7,6 +7,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertDavAccount, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -36,21 +38,9 @@ beforeEach(async () => {
   davCollectionId = randomUUID();
   davObjectId = randomUUID();
 
-  await pgSql`
-    INSERT INTO dav_accounts (id, name, url, username, password, is_active, state)
-    VALUES (${davAccountId}, 'dav-grants-test', 'https://dav.example.org/', 'u',
-      ${Buffer.from([0x00])}, true, 'active')
-  `;
-  await pgSql`
-    INSERT INTO dav_collections (id, account_id, kind, href, slug, display_name)
-    VALUES (${davCollectionId}, ${davAccountId}, 'calendar', 'https://dav.example.org/u/cal/', 'cal', 'Cal')
-  `;
-  await pgSql`
-    INSERT INTO dav_objects (id, account_id, collection_id, href, etag, kind, data, uid)
-    VALUES (${davObjectId}, ${davAccountId}, ${davCollectionId},
-      'https://dav.example.org/u/cal/evt-1.ics', '"etag1"', 'calendar',
-      'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'evt-1')
-  `;
+  await insertDavAccount(pgSql, { id: davAccountId, is_active: true, state: "active" });
+  await pgSql`INSERT INTO dav_collections ${pgSql(sealRow("dav_collections", { id: davCollectionId, account_id: davAccountId, kind: "calendar", href: "https://dav.example.org/u/cal/", slug: "cal", display_name: "Cal" }))}`;
+  await pgSql`INSERT INTO dav_objects ${pgSql(sealRow("dav_objects", { id: davObjectId, account_id: davAccountId, collection_id: davCollectionId, href: "https://dav.example.org/u/cal/evt-1.ics", etag: '"etag1"', kind: "calendar", data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", uid: "evt-1" }))}`;
 });
 
 /** Runs `fn` as postimap_app; always rolls back so attempts never persist. */
@@ -81,19 +71,14 @@ describe("postimap_app grants: DAV allowed writes", () => {
 
   test("can INSERT a new DAV account with the documented insert surface", async () => {
     await asAppRole(async (tx) => {
-      await expect(
-        tx`
-          INSERT INTO dav_accounts (id, name, url, username, password, is_active)
-          VALUES (gen_random_uuid(), 'app-created', 'https://x/', 'u', ${Buffer.from([0x00])}, true)
-        `,
-      ).resolves.toBeDefined();
+      await expect(insertDavAccount(tx, { is_active: true })).resolves.toBeDefined();
     });
   });
 
   test("can UPDATE the granted dav_accounts columns", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`UPDATE dav_accounts SET name = 'renamed', is_active = false WHERE id = ${davAccountId}`,
+        tx`UPDATE dav_accounts SET name = ${sealOf(davAccountId).sealText("dav_account.name", "renamed")}, is_active = false WHERE id = ${davAccountId}`,
       ).resolves.toBeDefined();
     });
   });
@@ -113,10 +98,7 @@ describe("postimap_app grants: DAV allowed writes", () => {
   test("can INSERT a new collection with the documented insert surface", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`
-          INSERT INTO dav_collections (id, account_id, kind, slug, display_name, color, description)
-          VALUES (gen_random_uuid(), ${davAccountId}, 'calendar', 'work', 'Work', '#ff0000', 'desc')
-        `,
+        tx`INSERT INTO dav_collections ${tx(sealRow("dav_collections", { id: randomUUID(), account_id: davAccountId, kind: "calendar", slug: "work", display_name: "Work", color: "#ff0000", description: "desc" }))}`,
       ).resolves.toBeDefined();
     });
   });
@@ -124,7 +106,7 @@ describe("postimap_app grants: DAV allowed writes", () => {
   test("can UPDATE the granted dav_collections columns", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`UPDATE dav_collections SET display_name = 'renamed', color = '#000', description = 'd', deleted_at = now() WHERE id = ${davCollectionId}`,
+        tx`UPDATE dav_collections SET display_name = ${sealOf(davAccountId).sealText("dav_collection.display_name", "renamed")}, color = '#000', description = ${sealOf(davAccountId).sealText("dav_collection.description", "renamed")}, deleted_at = now() WHERE id = ${davCollectionId}`,
       ).resolves.toBeDefined();
     });
   });
@@ -132,10 +114,7 @@ describe("postimap_app grants: DAV allowed writes", () => {
   test("can INSERT a new object with only account_id/collection_id/data", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`
-          INSERT INTO dav_objects (id, account_id, collection_id, data)
-          VALUES (gen_random_uuid(), ${davAccountId}, ${davCollectionId}, 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n')
-        `,
+        tx`INSERT INTO dav_objects ${tx(sealRow("dav_objects", { id: randomUUID(), account_id: davAccountId, collection_id: davCollectionId, data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" }))}`,
       ).resolves.toBeDefined();
     });
   });
@@ -144,7 +123,8 @@ describe("postimap_app grants: DAV allowed writes", () => {
     await asAppRole(async (tx) => {
       await expect(
         tx`
-          UPDATE dav_objects SET data = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n',
+          UPDATE dav_objects SET data = ${sealOf(davAccountId).sealText("dav_object.data", "x")},
+            data_digest = ${sealOf(davAccountId).digest("dav_object.data", "x")},
             collection_id = ${davCollectionId}, deleted_at = now()
           WHERE id = ${davObjectId}
         `,
@@ -154,9 +134,7 @@ describe("postimap_app grants: DAV allowed writes", () => {
 
   test("can acknowledge a DAV notification", async () => {
     const [row] = await pgSql`
-      INSERT INTO dav_notifications (account_id, action, collection_id, object_id, error)
-      VALUES (${davAccountId}, 'put', ${davCollectionId}, ${davObjectId}, 'boom')
-      RETURNING id
+      INSERT INTO dav_notifications ${pgSql(sealRow("dav_notifications", { account_id: davAccountId, action: "put", collection_id: davCollectionId, object_id: davObjectId, error: "boom" }))} RETURNING id
     `;
     await asAppRole(async (tx) => {
       await expect(
@@ -168,45 +146,32 @@ describe("postimap_app grants: DAV allowed writes", () => {
 
 describe("postimap_app grants: DAV forbidden writes", () => {
   test("cannot INSERT the PostIMAP-managed href/etag/state columns of a dav_account", async () => {
-    await expect(
-      asAppRole(
-        (tx) => tx`
-          INSERT INTO dav_accounts (name, url, username, password, state)
-          VALUES ('sneaky', 'https://x/', 'u', ${Buffer.from([0x00])}, 'active')
-        `,
-      ),
-    ).rejects.toThrow(/permission denied/i);
+    await expect(asAppRole((tx) => insertDavAccount(tx, { state: "active" }))).rejects.toThrow(
+      /permission denied/i,
+    );
   });
 
-  test("cannot UPDATE a dav_account column outside the grant list (e.g. state, principal_url)", async () => {
+  test("cannot UPDATE a dav_account column outside the grant list (e.g. state, discovered)", async () => {
     await expect(
       asAppRole((tx) => tx`UPDATE dav_accounts SET state = 'active' WHERE id = ${davAccountId}`),
     ).rejects.toThrow(/permission denied/i);
     await expect(
-      asAppRole(
-        (tx) =>
-          tx`UPDATE dav_accounts SET principal_url = 'https://hacked/' WHERE id = ${davAccountId}`,
-      ),
+      asAppRole((tx) => tx`UPDATE dav_accounts SET discovered = NULL WHERE id = ${davAccountId}`),
     ).rejects.toThrow(/permission denied/i);
   });
 
   test("cannot INSERT the PostIMAP-managed href of a dav_collection", async () => {
     await expect(
       asAppRole(
-        (tx) => tx`
-          INSERT INTO dav_collections (account_id, kind, slug, href)
-          VALUES (${davAccountId}, 'calendar', 'sneaky', 'https://x/sneaky/')
-        `,
+        (tx) =>
+          tx`INSERT INTO dav_collections ${tx(sealRow("dav_collections", { account_id: davAccountId, kind: "calendar", slug: "sneaky", href: "https://x/sneaky/" }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
   });
 
   test("cannot UPDATE a dav_collection column outside the create/props surface", async () => {
     await expect(
-      asAppRole(
-        (tx) =>
-          tx`UPDATE dav_collections SET href = 'https://hacked/' WHERE id = ${davCollectionId}`,
-      ),
+      asAppRole((tx) => tx`UPDATE dav_collections SET href = NULL WHERE id = ${davCollectionId}`),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole(
@@ -218,25 +183,21 @@ describe("postimap_app grants: DAV forbidden writes", () => {
   test("cannot INSERT the parsed columns of a dav_object -- they are PostIMAP's reading of data", async () => {
     await expect(
       asAppRole(
-        (tx) => tx`
-          INSERT INTO dav_objects (account_id, collection_id, data, uid)
-          VALUES (${davAccountId}, ${davCollectionId}, 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', 'sneaky-uid')
-        `,
+        (tx) =>
+          tx`INSERT INTO dav_objects ${tx(sealRow("dav_objects", { account_id: davAccountId, collection_id: davCollectionId, data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", all_day: true }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole(
-        (tx) => tx`
-          INSERT INTO dav_objects (account_id, collection_id, data, etag)
-          VALUES (${davAccountId}, ${davCollectionId}, 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n', '"sneaky"')
-        `,
+        (tx) =>
+          tx`INSERT INTO dav_objects ${tx(sealRow("dav_objects", { account_id: davAccountId, collection_id: davCollectionId, data: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", etag: '"sneaky"' }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
   });
 
-  test("cannot UPDATE a dav_object's parsed columns directly (e.g. summary, dtstart)", async () => {
+  test("cannot UPDATE a dav_object's parsed columns directly (e.g. envelope, dtstart)", async () => {
     await expect(
-      asAppRole((tx) => tx`UPDATE dav_objects SET summary = 'hacked' WHERE id = ${davObjectId}`),
+      asAppRole((tx) => tx`UPDATE dav_objects SET envelope = NULL WHERE id = ${davObjectId}`),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole((tx) => tx`UPDATE dav_objects SET etag = '"hacked"' WHERE id = ${davObjectId}`),
@@ -263,7 +224,7 @@ describe("postimap_app grants: DAV forbidden writes", () => {
       asAppRole(
         (tx) => tx`
           INSERT INTO dav_notifications (account_id, action, error)
-          VALUES (${davAccountId}, 'put', 'sneaky')
+          VALUES (${davAccountId}, 'put', NULL)
         `,
       ),
     ).rejects.toThrow(/permission denied/i);

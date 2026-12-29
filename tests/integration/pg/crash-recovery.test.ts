@@ -11,6 +11,7 @@ import {
   dropTestSchema,
   getDatabaseUrl,
 } from "../../setup/e2e-helpers.js";
+import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -26,16 +27,9 @@ beforeAll(async () => {
   pgSql = connectPg(schema);
   db = createTestDb(getDatabaseUrl(schema));
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'crash-test', '127.0.0.1', 993, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox" }))}`;
 });
 
 afterAll(async () => {
@@ -82,12 +76,15 @@ describe("PG Integration: crash recovery", () => {
     await startupRecovery(db);
 
     for (const id of processingIds) {
-      const rows = await pgSql`
-        SELECT status, error FROM sync_queue WHERE id = ${id}
-      `;
+      const rows = await openRows(
+        "sync_queue",
+        pgSql`
+        SELECT * FROM sync_queue WHERE id = ${id}
+      `,
+      );
       expect(rows).toHaveLength(1);
       expect(rows[0].status).toBe("pending");
-      expect(rows[0].error).toBe("Reset on startup (process restart)");
+      expect(rows[0].attempts).toBe(0);
     }
 
     const afterPending = await pgSql`

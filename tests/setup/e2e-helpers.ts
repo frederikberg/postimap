@@ -1,17 +1,23 @@
 import { randomUUID } from "node:crypto";
 import type { Kysely } from "kysely";
 import type postgres from "postgres";
-import { encryptPassword } from "../../src/crypto.js";
 import type { Database } from "../../src/db/schema.js";
 import { ImapClient } from "../../src/imap/pool.js";
+import type { AccountSeal } from "../../src/keys/account-seal.js";
+import type { KeyVault } from "../../src/keys/vault.js";
 import { env, getDatabaseUrl, testTls } from "./env.js";
 import { MailServerAdmin } from "./mailserver-admin.js";
 import { connectPg, createTestDb, createTestSchema, dropTestSchema } from "./pg-helpers.js";
+import { insertAccount, sealRow } from "./sealed-fixtures.js";
+import { openVault } from "./test-keys.js";
 
 export interface E2EContext {
   pgSql: postgres.Sql;
   schema: string;
   db: Kysely<Database>;
+  /** The service's keys, those of the context's account held. */
+  vault: KeyVault;
+  seal: AccountSeal;
   imapClient: ImapClient;
   admin: MailServerAdmin;
   testEmail: string;
@@ -29,9 +35,8 @@ export interface SetupE2EOptions {
   /** Custom folder IMAP name (defaults to "INBOX") */
   folderImapName?: string;
   /**
-   * Point the account's smtp_* columns at the test Mailpit instance, exercising the
-   * same credential-decrypt path as imap_password. Mailpit accepts any SMTP AUTH
-   * credentials, so the value only needs to round-trip, not actually authenticate.
+   * Give the account the test Mailpit instance to send through. Mailpit accepts any SMTP
+   * AUTH credentials.
    */
   smtp?: boolean;
 }
@@ -59,33 +64,40 @@ export async function setupE2EContext(opts?: SetupE2EOptions): Promise<E2EContex
   const pgSql = connectPg(schema);
   const db = createTestDb(getDatabaseUrl(schema));
 
-  const smtpColumns = opts?.smtp
-    ? {
-        smtp_host: env.MAILPIT_HOST,
-        smtp_port: env.MAILPIT_SMTP_PORT,
-        smtp_user: testEmail,
-        smtp_password: encryptPassword(testPassword),
-      }
-    : { smtp_host: null, smtp_port: null, smtp_user: null, smtp_password: null };
+  await insertAccount(pgSql, {
+    id: accountId,
+    name: testEmail,
+    connection: {
+      imap: {
+        host: env.IMAP_HOST,
+        port: env.IMAP_PORT,
+        user: testEmail,
+        password: testPassword,
+      },
+      smtp: opts?.smtp
+        ? {
+            host: env.MAILPIT_HOST,
+            port: env.MAILPIT_SMTP_PORT,
+            user: testEmail,
+            password: testPassword,
+          }
+        : null,
+    },
+    state: "active",
+  });
+  const vault = await openVault(db, accountId);
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password,
-      smtp_host, smtp_port, smtp_user, smtp_password, is_active, state)
-    VALUES (
-      ${accountId}, ${testEmail}, ${env.IMAP_HOST}, ${env.IMAP_PORT},
-      ${testEmail}, ${encryptPassword(testPassword)},
-      ${smtpColumns.smtp_host}, ${smtpColumns.smtp_port}, ${smtpColumns.smtp_user},
-      ${smtpColumns.smtp_password},
-      true, 'active'
-    )
-  `;
-
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, ${folderImapName},
-      ${folderImapName === "INBOX" ? "Inbox" : folderImapName},
-      ${folderImapName === "INBOX" ? "inbox" : null})
-  `;
+  const folder = sealRow("folders", {
+    id: folderId,
+    account_id: accountId,
+    imap_name: folderImapName,
+    display_name: folderImapName === "INBOX" ? "Inbox" : folderImapName,
+    special_use: folderImapName === "INBOX" ? "inbox" : null,
+  });
+  await pgSql.begin(async (tx) => {
+    await tx`SET LOCAL postimap.writer = 'sync'`;
+    await tx`INSERT INTO folders ${tx(folder)}`;
+  });
 
   let imapClient: ImapClient;
   if (opts?.skipImap) {
@@ -107,6 +119,8 @@ export async function setupE2EContext(opts?: SetupE2EOptions): Promise<E2EContex
     pgSql,
     schema,
     db,
+    vault,
+    seal: vault.seal(accountId),
     imapClient,
     admin,
     testEmail,
@@ -124,6 +138,7 @@ export async function teardownE2EContext(ctx: E2EContext): Promise<void> {
   if (ctx.imapClient?.isConnected?.()) {
     await ctx.imapClient.disconnect();
   }
+  await ctx.vault?.stop();
   if (ctx.db) {
     await ctx.db.destroy();
   }
@@ -152,4 +167,6 @@ export {
 } from "./mailpit-helpers.js";
 export { MailServerAdmin } from "./mailserver-admin.js";
 export { connectPg, createTestDb, createTestSchema, dropTestSchema } from "./pg-helpers.js";
+export * from "./sealed-fixtures.js";
+export * from "./test-keys.js";
 export { waitFor, waitForNotify } from "./wait-for.js";

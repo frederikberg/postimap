@@ -4,6 +4,7 @@ import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
 import type { ServerCapabilities } from "../imap/capabilities.js";
 import type { ImapClient } from "../imap/pool.js";
+import type { KeyVault } from "../keys/vault.js";
 import { createLogger } from "../util/logger.js";
 import { type AccountState, AccountSync } from "./account-sync.js";
 import { OutboundProcessor } from "./outbound.js";
@@ -44,7 +45,6 @@ export class Orchestrator {
       MAX_RETRY_ATTEMPTS: number;
       IMAP_TLS_REJECT_UNAUTHORIZED: boolean;
       SMTP_TLS_REJECT_UNAUTHORIZED: boolean;
-      ENCRYPTION_KEY?: string;
       IDLE_FOLDERS: string[];
       MAX_MESSAGE_BYTES?: number;
       FULL_TIER_MAX_SKIP_SECONDS: number;
@@ -52,6 +52,7 @@ export class Orchestrator {
       RETENTION_INTERVAL_HOURS: number;
     },
     private databaseUrl: string,
+    private vault: KeyVault,
   ) {}
 
   async start(): Promise<void> {
@@ -67,6 +68,7 @@ export class Orchestrator {
       this.config.OUTBOUND_POLL_SECONDS * 1_000,
       this.config.BATCH_STALL_SECONDS * 1_000,
       this.config.MAX_RETRY_ATTEMPTS,
+      this.vault.seal,
       this.config.OUTBOUND_BATCH_SIZE,
     );
     await this.outboundProcessor.start();
@@ -79,7 +81,7 @@ export class Orchestrator {
       this.config.BATCH_STALL_SECONDS * 1_000,
       this.config.SENT_COPY_WAIT_SECONDS * 1_000,
       this.config.SMTP_TLS_REJECT_UNAUTHORIZED,
-      this.config.ENCRYPTION_KEY,
+      this.vault.seal,
     );
     await this.outboxProcessor.start();
 
@@ -110,9 +112,7 @@ export class Orchestrator {
       const event = payload as { type?: string; account_id?: string; changed?: string[] };
       if (event.type !== "account" || !event.account_id) return;
       const accountId = event.account_id;
-      const loginChanged = (event.changed ?? []).some(
-        (column) => column === "imap_user" || column === "imap_password",
-      );
+      const loginChanged = (event.changed ?? []).includes("connection");
       this.enqueueAccountChange(accountId, loginChanged);
     });
 
@@ -192,6 +192,7 @@ export class Orchestrator {
       syncing: 0,
       active: 0,
       error: 0,
+      locked: 0,
       disabled: 0,
     };
 
@@ -267,8 +268,8 @@ export class Orchestrator {
         await this.startAccount(accountId);
       } else if (loginChanged) {
         // The running sync holds a connection opened with the old login. A new start
-        // reads the row again, and re-encrypts a plaintext password on the way.
-        log.info({ accountId }, "IMAP login changed, restarting sync");
+        // reads the row again.
+        log.info({ accountId }, "Connection settings changed, restarting sync");
         await existing.stop();
         this.accounts.delete(accountId);
         await this.startAccount(accountId);
@@ -291,7 +292,7 @@ export class Orchestrator {
       accountId,
       this.db,
       this.config,
-      this.databaseUrl,
+      this.vault,
       this.outboundProcessor,
       this.outboxProcessor,
     );

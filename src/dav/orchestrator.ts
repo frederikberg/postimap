@@ -2,6 +2,7 @@ import type { Kysely } from "kysely";
 import type { Subscriber } from "pg-listen";
 import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
+import type { KeyVault } from "../keys/vault.js";
 import { createLogger } from "../util/logger.js";
 import { type DavAccountState, DavAccountSync, type DavAccountSyncConfig } from "./account-sync.js";
 import type { DavClient } from "./client.js";
@@ -28,6 +29,7 @@ export interface DavOrchestratorStatus {
  */
 export class DavOrchestrator {
   private accounts = new Map<string, DavAccountSync>();
+  private accountChanges = new Map<string, Promise<void>>();
   private subscriber: Subscriber | null = null;
   private outboundProcessor: DavOutboundProcessor | null = null;
   private retentionJob: DavRetentionJob | null = null;
@@ -41,6 +43,7 @@ export class DavOrchestrator {
       RETENTION_INTERVAL_HOURS: number;
     },
     private databaseUrl: string,
+    private vault: KeyVault,
   ) {}
 
   async start(): Promise<void> {
@@ -52,6 +55,7 @@ export class DavOrchestrator {
       this.databaseUrl,
       (accountId) => this.getClientForAccount(accountId),
       this.config.OUTBOUND_POLL_SECONDS * 1_000,
+      this.vault.seal,
     );
     await this.outboundProcessor.start();
 
@@ -76,11 +80,10 @@ export class DavOrchestrator {
 
     this.subscriber.notifications.on("postimap_events", (payload) => {
       if (typeof payload !== "object" || payload === null) return;
-      const event = payload as { type?: string; account_id?: string };
+      const event = payload as { type?: string; account_id?: string; changed?: string[] };
       if (event.type !== "dav_account" || !event.account_id) return;
-      this.onAccountChange(event.account_id).catch((err) => {
-        log.error({ err, accountId: event.account_id }, "Failed to handle DAV account change");
-      });
+      const loginChanged = (event.changed ?? []).includes("connection");
+      this.enqueueAccountChange(event.account_id, loginChanged);
     });
 
     this.subscriber.notifications.on("postimap_commands", (payload) => {
@@ -150,6 +153,7 @@ export class DavOrchestrator {
       syncing: 0,
       active: 0,
       error: 0,
+      locked: 0,
       disabled: 0,
     };
     for (const [accountId, accountSync] of this.accounts) {
@@ -166,7 +170,22 @@ export class DavOrchestrator {
     await accountSync.requestSync();
   }
 
-  private async onAccountChange(accountId: string): Promise<void> {
+  /** Handlers for one account run one after another, as in `sync/orchestrator.ts`. */
+  private enqueueAccountChange(accountId: string, loginChanged: boolean): void {
+    const previous = this.accountChanges.get(accountId) ?? Promise.resolve();
+    const next = previous
+      .then(() => this.onAccountChange(accountId, loginChanged))
+      .catch((err) => {
+        log.error({ err, accountId }, "Failed to handle DAV account change");
+      })
+      .finally(() => {
+        if (this.accountChanges.get(accountId) === next) this.accountChanges.delete(accountId);
+      });
+    this.accountChanges.set(accountId, next);
+  }
+
+  private async onAccountChange(accountId: string, loginChanged: boolean): Promise<void> {
+    if (!this.running) return;
     const account = await this.db
       .selectFrom("dav_accounts")
       .select(["id", "is_active"])
@@ -185,7 +204,7 @@ export class DavOrchestrator {
     if (account.is_active) {
       if (!existing) {
         await this.startAccount(accountId);
-      } else if (existing.getState() === "disabled") {
+      } else if (existing.getState() === "disabled" || loginChanged) {
         await existing.stop();
         this.accounts.delete(accountId);
         await this.startAccount(accountId);
@@ -198,7 +217,13 @@ export class DavOrchestrator {
 
   private async startAccount(accountId: string): Promise<void> {
     if (!this.outboundProcessor || !this.running) return;
-    const accountSync = new DavAccountSync(accountId, this.db, this.config, this.outboundProcessor);
+    const accountSync = new DavAccountSync(
+      accountId,
+      this.db,
+      this.config,
+      this.vault,
+      this.outboundProcessor,
+    );
     this.accounts.set(accountId, accountSync);
     accountSync
       .start()

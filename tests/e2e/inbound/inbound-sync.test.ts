@@ -10,6 +10,8 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
+import { openRows, withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -26,7 +28,7 @@ describe("E2E: inbound sync", () => {
     const uniqueSubject = `E2E New Mail ${randomUUID().slice(0, 8)}`;
     const bodyText = "This is the body for the E2E new-mail test.";
 
-    const sync = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const sync = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
 
     // Initial (full) sync -- should be empty
     const initialResult = await sync.syncFolder(ctx.folderId, "INBOX");
@@ -56,11 +58,14 @@ describe("E2E: inbound sync", () => {
     expect(syncResult.newMessages).toBeGreaterThanOrEqual(1);
 
     // Verify message in PG
-    const rows = await ctx.pgSql`
-      SELECT subject, from_addr, body_text, is_seen, is_flagged
+    const rows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT *
       FROM messages
       WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL
-    `;
+    `,
+    );
 
     expect(rows.length).toBeGreaterThanOrEqual(1);
     const msg = rows.find((r) => r.subject === uniqueSubject);
@@ -85,7 +90,7 @@ describe("E2E: inbound sync", () => {
       await checkClient.logout();
     }
 
-    const sync = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const sync = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
 
     const result1 = await sync.syncFolder(ctx.folderId, "INBOX");
     expect(result1.errors).toEqual([]);
@@ -93,7 +98,7 @@ describe("E2E: inbound sync", () => {
 
     const beforeRows = await ctx.pgSql`
       SELECT imap_uid, is_seen, updated_at FROM messages
-      WHERE folder_id = ${ctx.folderId} AND subject = ${uniqueSubject} AND expunged_at IS NULL
+      WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, uniqueSubject)}) AND expunged_at IS NULL
     `;
     expect(beforeRows).toHaveLength(1);
     const beforeUpdatedAt = new Date(beforeRows[0].updated_at).getTime();
@@ -119,7 +124,7 @@ describe("E2E: inbound sync", () => {
 
     const afterRows = await ctx.pgSql`
       SELECT is_seen, updated_at FROM messages
-      WHERE folder_id = ${ctx.folderId} AND subject = ${uniqueSubject} AND expunged_at IS NULL
+      WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, uniqueSubject)}) AND expunged_at IS NULL
     `;
     expect(afterRows).toHaveLength(1);
     expect(afterRows[0].is_seen).toBe(true);
@@ -132,16 +137,19 @@ describe("E2E: inbound sync", () => {
     await appendBulkMessages(appendClient, "INBOX", BULK_COUNT, ["\\Seen"]);
     await appendClient.logout();
 
-    const sync = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const sync = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
 
     const result = await sync.syncFolder(ctx.folderId, "INBOX");
     expect(result.errors).toEqual([]);
     expect(result.newMessages).toBeGreaterThanOrEqual(BULK_COUNT);
 
-    const rows = await ctx.pgSql`
-      SELECT id, subject, body_text, is_seen FROM messages
+    const rows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL AND subject LIKE 'Bulk message%'
-    `;
+    `,
+    );
 
     expect(rows.length).toBeGreaterThanOrEqual(BULK_COUNT);
 
@@ -182,19 +190,22 @@ describe("E2E: inbound sync", () => {
     const sync = new InboundSync(
       ctx.imapClient,
       ctx.db,
-      ctx.accountId,
+      sealOf(ctx.accountId),
       testCapabilities,
       MAX_MESSAGE_BYTES,
     );
     const result = await sync.syncFolder(ctx.folderId, "INBOX");
     expect(result.errors).toEqual([]);
 
-    const rows = await ctx.pgSql`
-      SELECT subject, from_addr, is_truncated, body_text, raw_source
+    const rows = await openRows(
+      "messages",
+      ctx.pgSql`
+      SELECT *
       FROM messages
       WHERE folder_id = ${ctx.folderId} AND expunged_at IS NULL
         AND subject IN (${largeSubject}, ${smallSubject})
-    `;
+    `,
+    );
     expect(rows).toHaveLength(2);
 
     const large = rows.find((r) => r.subject === largeSubject);

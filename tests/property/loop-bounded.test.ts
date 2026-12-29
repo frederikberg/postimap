@@ -11,6 +11,8 @@ import {
   testCapabilities,
   waitFor,
 } from "../setup/e2e-helpers.js";
+import { withSubject } from "../setup/sealed-fixtures.js";
+import { sealOf } from "../setup/test-keys.js";
 
 let ctx: E2EContext;
 const suffix = randomUUID().slice(0, 8);
@@ -47,13 +49,18 @@ describe("Property: loop bounded", () => {
     );
     await checkClient.logout();
 
-    const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+    const inbound = new InboundSync(
+      ctx.imapClient,
+      ctx.db,
+      sealOf(ctx.accountId),
+      testCapabilities,
+    );
     await inbound.fullSync(ctx.folderId, "INBOX");
 
     await ctx.pgSql.unsafe(`SET search_path TO "${ctx.schema}", public`);
     const msgRows = await ctx.pgSql`
       SELECT id FROM messages
-      WHERE folder_id = ${ctx.folderId} AND subject = ${uniqueSubject} AND expunged_at IS NULL
+      WHERE folder_id = ${ctx.folderId} AND id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, uniqueSubject)}) AND expunged_at IS NULL
     `;
     expect(msgRows).toHaveLength(1);
     const msgId = msgRows[0].id;

@@ -12,6 +12,7 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertDavAccount, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
 
 let pgSql: postgres.Sql;
 let db: Kysely<Database>;
@@ -43,30 +44,29 @@ beforeEach(async () => {
   accountId = randomUUID();
   calendarId = randomUUID();
   otherCalendarId = randomUUID();
-  await pgSql`
-    INSERT INTO dav_accounts (id, name, url, username, password, is_active, state)
-    VALUES (${accountId}, 'dav-triggers', 'https://dav.example.org/', 'u', ${Buffer.from([0x00])}, true, 'active')
-  `;
+  await insertDavAccount(pgSql, { id: accountId, is_active: true, state: "active" });
   // Mirrored collections, written the way discovery writes them.
   await withSyncWriter(db, (trx) =>
     trx
       .insertInto("dav_collections")
-      .values([
-        {
-          id: calendarId,
-          account_id: accountId,
-          kind: "calendar",
-          href: "https://dav.example.org/u/cal/",
-          slug: "cal",
-        },
-        {
-          id: otherCalendarId,
-          account_id: accountId,
-          kind: "calendar",
-          href: "https://dav.example.org/u/other/",
-          slug: "other",
-        },
-      ])
+      .values(
+        sealRows("dav_collections", [
+          {
+            id: calendarId,
+            account_id: accountId,
+            kind: "calendar",
+            href: "https://dav.example.org/u/cal/",
+            slug: "cal",
+          },
+          {
+            id: otherCalendarId,
+            account_id: accountId,
+            kind: "calendar",
+            href: "https://dav.example.org/u/other/",
+            slug: "other",
+          },
+        ]),
+      )
       .execute(),
   );
 });
@@ -91,16 +91,17 @@ async function mirroredObject(collectionId: string, href: string): Promise<strin
   await withSyncWriter(db, (trx) =>
     trx
       .insertInto("dav_objects")
-      .values({
-        id,
-        account_id: accountId,
-        collection_id: collectionId,
-        href,
-        etag: '"e1"',
-        kind: "calendar",
-        data: ICS,
-        uid: href,
-      })
+      .values(
+        sealRow("dav_objects", {
+          id,
+          account_id: accountId,
+          collection_id: collectionId,
+          href,
+          etag: '"e1"',
+          kind: "calendar",
+          data: ICS,
+        }) as never,
+      )
       .execute(),
   );
   return id;
@@ -205,10 +206,9 @@ describe("dav_objects triggers -> dav_sync_queue", () => {
 
 describe("dav_collections triggers -> dav_sync_queue", () => {
   test("a consumer INSERT enqueues mkcol with the kind, slug and name it will need", async () => {
-    const [row] = await pgSql<{ id: string }[]>`
-      INSERT INTO dav_collections (account_id, kind, slug, display_name)
-      VALUES (${accountId}, 'addressbook', 'friends', 'Friends') RETURNING id
-    `;
+    const [row] = await pgSql<
+      { id: string }[]
+    >`INSERT INTO dav_collections ${pgSql(sealRow("dav_collections", { account_id: accountId, kind: "addressbook", slug: "friends", display_name: "Friends" }))} RETURNING id`;
     const entries = await queue();
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ action: "mkcol", collection_id: row.id });

@@ -9,6 +9,7 @@ import {
   setupE2EContext,
   teardownE2EContext,
 } from "../../setup/e2e-helpers.js";
+import { nameHash } from "../../setup/sealed-fixtures.js";
 
 let ctx: E2EContext;
 
@@ -64,7 +65,7 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
         FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: ["INBOX"],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );
@@ -98,7 +99,7 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
         FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: ["INBOX", "DoesNotExist"],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );
@@ -136,7 +137,7 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
         FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: ["INBOX"],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );
@@ -157,7 +158,7 @@ describe("E2E: sync.idle_folders bounds IDLE connections", () => {
 
       // The consumer's write: push Work, stop pushing INBOX.
       await ctx.pgSql`
-        UPDATE folders SET idle_requested = (imap_name = 'Work')
+        UPDATE folders SET idle_requested = (imap_name_hash = ${nameHash(ctx.accountId, "Work")})
         WHERE account_id = ${ctx.accountId}
       `;
       await accountSync.requestSync();
@@ -192,7 +193,7 @@ describe("E2E: an abandoned IDLE watch reports as PostIMAP's own write", () => {
         FULL_TIER_MAX_SKIP_SECONDS: 0,
         IDLE_FOLDERS: [],
       },
-      getDatabaseUrl(ctx.schema),
+      ctx.vault,
       stubProcessor(),
       stubProcessor(),
     );

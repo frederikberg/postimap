@@ -1,9 +1,11 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import * as net from "node:net";
 import type { Kysely } from "kysely";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Database } from "../../../src/db/schema.js";
 import { type SignInProbeConfig, SignInProbeProcessor } from "../../../src/probe/processor.js";
+import { open, type SealKey, seal, sealKeyFromSecrets } from "../../../src/seal/codec.js";
 import {
   connectPg,
   createTestDb,
@@ -11,6 +13,7 @@ import {
   dropTestSchema,
   getDatabaseUrl,
 } from "../../setup/pg-helpers.js";
+import { insertKeyHolder, testKeys } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 let admin: postgres.Sql;
@@ -36,6 +39,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await admin`DELETE FROM sign_in_probes`;
+  holderId = await insertKeyHolder(admin);
 });
 
 const config: SignInProbeConfig = {
@@ -47,10 +51,27 @@ const config: SignInProbeConfig = {
   IMAP_TLS_REJECT_UNAUTHORIZED: true,
   SMTP_TLS_REJECT_UNAUTHORIZED: true,
   DAV_TLS_REJECT_UNAUTHORIZED: true,
-  ENCRYPTION_KEY: undefined,
 };
 
-const password = Buffer.concat([Buffer.from([0x00]), Buffer.from("secret", "utf-8")]);
+const SECRET = "marker-password";
+const NOWHERE = { host: "imap.example.com", port: 993, user: "me@example.com", password: SECRET };
+
+let holderId: string;
+let key: SealKey;
+
+/** What a consumer inserts: the request sealed with a key made for this one test. */
+function probeRow(request: object) {
+  const { secret, wrapped } = testKeys.wrap();
+  const keyId = randomBytes(8);
+  key = sealKeyFromSecrets(keyId, secret, secret);
+  return {
+    key_holder_id: holderId,
+    key_id: keyId,
+    wrap_id: randomUUID(),
+    wrapped,
+    request: seal(key, Buffer.from(JSON.stringify(request)), "probe.request"),
+  };
+}
 
 /** Runs `fn` as postimap_app and commits, the way a consumer's own transaction would. */
 async function asApp<T>(fn: (tx: postgres.TransactionSql) => Promise<T>): Promise<T> {
@@ -73,10 +94,7 @@ describe("sign_in_probes: what a consumer may do", () => {
   test("inserts a probe, reads the result columns and deletes the row", async () => {
     const id = await asApp(async (tx) => {
       const [row] = await tx`
-        INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password)
-        VALUES ('imap.example.com', 993, 'me@example.com', ${password})
-        RETURNING id
-      `;
+        INSERT INTO sign_in_probes ${tx(probeRow({ imap: NOWHERE }))} RETURNING id`;
       return row.id as string;
     });
     await asApp(async (tx) => {
@@ -89,105 +107,116 @@ describe("sign_in_probes: what a consumer may do", () => {
     expect(await admin`SELECT 1 FROM sign_in_probes WHERE id = ${id}`).toHaveLength(0);
   });
 
-  test("never reads a password back", async () => {
-    await admin`
-      INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password)
-      VALUES ('imap.example.com', 993, 'me@example.com', ${password})
-    `;
-    for (const column of ["imap_password", "smtp_password", "dav_password"]) {
-      await expect(
-        asApp((tx) => tx.unsafe(`SELECT ${column} FROM sign_in_probes`)),
-      ).rejects.toThrow(/permission denied/);
+  test("cannot read the request back, or write a status or a result", async () => {
+    await admin`INSERT INTO sign_in_probes ${admin(probeRow({ imap: NOWHERE }))}`;
+    for (const attempt of [
+      (tx: postgres.TransactionSql) => tx`SELECT request FROM sign_in_probes`,
+      (tx: postgres.TransactionSql) => tx`UPDATE sign_in_probes SET imap_result = 'ok'`,
+      (tx: postgres.TransactionSql) =>
+        tx`INSERT INTO sign_in_probes ${tx({ ...probeRow({}), status: "done" })}`,
+    ]) {
+      await expect(asApp(attempt)).rejects.toThrow(/permission denied/);
     }
-  });
-
-  test("cannot write the status or a result", async () => {
-    await expect(
-      asApp(
-        (tx) => tx`
-          INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password, status)
-          VALUES ('imap.example.com', 993, 'me@example.com', ${password}, 'done')
-        `,
-      ),
-    ).rejects.toThrow(/permission denied/);
-    await admin`
-      INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password)
-      VALUES ('imap.example.com', 993, 'me@example.com', ${password})
-    `;
-    await expect(
-      asApp((tx) => tx`UPDATE sign_in_probes SET imap_result = 'signed_in'`),
-    ).rejects.toThrow(/permission denied/);
-  });
-
-  test("a half without its password, or a probe with nothing to test, is refused at insert", async () => {
-    await expect(
-      asApp(
-        (tx) => tx`
-          INSERT INTO sign_in_probes (smtp_host, smtp_port, smtp_user)
-          VALUES ('smtp.example.com', 587, 'me@example.com')
-        `,
-      ),
-    ).rejects.toThrow(/sign_in_probes_smtp_complete/);
-    await expect(
-      asApp((tx) => tx`INSERT INTO sign_in_probes (id) VALUES (gen_random_uuid())`),
-    ).rejects.toThrow(/sign_in_probes_something_to_test/);
   });
 });
 
 describe("sign_in_probes: lifetime and bounds", () => {
-  test("a row older than retention is deleted unrun, whatever its state", async () => {
-    await admin`
-      INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password, created_at)
-      VALUES ('imap.example.com', 993, 'me@example.com', ${password}, now() - interval '1 hour')
-    `;
-    const processor = new SignInProbeProcessor(db, getDatabaseUrl(schema), config);
+  async function withProcessor(
+    overrides: Partial<SignInProbeConfig>,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const processor = new SignInProbeProcessor(
+      db,
+      getDatabaseUrl(schema),
+      { ...config, ...overrides },
+      testKeys,
+    );
     await processor.start();
     try {
-      expect(await admin`SELECT 1 FROM sign_in_probes`).toHaveLength(0);
+      await fn();
     } finally {
       await processor.stop();
     }
+  }
+
+  test("a row older than retention is deleted unrun, whatever its state", async () => {
+    const created_at = new Date(Date.now() - 3_600_000);
+    await admin`
+      INSERT INTO sign_in_probes ${admin({ ...probeRow({ imap: NOWHERE }), created_at })}`;
+    await withProcessor({}, async () => {
+      expect(await admin`SELECT 1 FROM sign_in_probes`).toHaveLength(0);
+    });
   });
 
   test("a probe left running by a previous process is finished as interrupted", async () => {
-    const [row] = await admin`
-      INSERT INTO sign_in_probes (status, imap_host, imap_port, imap_user,
-                                  smtp_host, smtp_port, smtp_user)
-      VALUES ('running', 'imap.example.com', 993, 'me@example.com',
-              'smtp.example.com', 465, 'me@example.com')
-      RETURNING id
-    `;
-    const processor = new SignInProbeProcessor(db, getDatabaseUrl(schema), config);
-    await processor.start();
-    try {
-      const [after] = await admin`SELECT * FROM sign_in_probes WHERE id = ${row.id}`;
+    const { request: _gone, ...row } = probeRow({});
+    await admin`INSERT INTO sign_in_probes ${admin({
+      ...row,
+      status: "running",
+      imap_result: "interrupted",
+      smtp_result: "ok",
+    })}`;
+    await withProcessor({}, async () => {
+      const [after] = await admin`SELECT * FROM sign_in_probes`;
       expect(after).toMatchObject({
         status: "done",
-        imap_result: "failed",
-        smtp_result: "failed",
+        imap_result: "interrupted",
+        smtp_result: "ok",
         dav_result: null,
       });
-      expect(after.imap_error).toMatch(/restart/);
-    } finally {
-      await processor.stop();
-    }
+    });
+  });
+
+  test("the request is gone while a probe runs, and its failure is sealed with the probe's key", async () => {
+    // A listener that never answers keeps the probe running for as long as it is watched.
+    const silent = net.createServer(() => {});
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    const { port } = silent.address() as net.AddressInfo;
+    await admin`INSERT INTO sign_in_probes ${admin(
+      probeRow({ imap: { ...NOWHERE, host: "127.0.0.1", port } }),
+    )}`;
+    await withProcessor({ TIMEOUT_SECONDS: 1 }, async () => {
+      const running = await waitFor(
+        async () => (await admin`SELECT * FROM sign_in_probes WHERE status = 'running'`)[0],
+      );
+      expect(running).toMatchObject({ request: null, imap_result: "interrupted" });
+      const done = await waitFor(
+        async () => (await admin`SELECT * FROM sign_in_probes WHERE status = 'done'`)[0],
+      );
+      expect(done).toMatchObject({ imap_result: "failed", imap_error_class: "timeout" });
+      expect(open(key, done.imap_error, "probe.error").toString()).not.toBe("");
+    });
+    silent.close();
+  });
+
+  test("a locked person's probe waits as it is, does not hold up others, and runs after the unlock", async () => {
+    const port = await closedPort();
+    const request = { imap: { ...NOWHERE, host: "127.0.0.1", port } };
+    const waiting = holderId;
+    testKeys.lock(waiting);
+    await admin`INSERT INTO sign_in_probes ${admin(probeRow(request))}`;
+    holderId = await insertKeyHolder(admin);
+    await admin`INSERT INTO sign_in_probes ${admin(probeRow(request))}`;
+
+    const statusOf = async (id: string) =>
+      (await admin`SELECT status, request FROM sign_in_probes WHERE key_holder_id = ${id}`)[0];
+    await withProcessor({ POLL_SECONDS: 1 }, async () => {
+      await waitFor(async () => (await statusOf(holderId)).status === "done");
+      const row = await statusOf(waiting);
+      expect(row.status).toBe("pending");
+      expect(row.request).not.toBeNull();
+
+      testKeys.unlock(waiting);
+      await waitFor(async () => (await statusOf(waiting)).status === "done");
+    });
   });
 
   test("probes past the per-minute rate wait, still pending", async () => {
     const port = await closedPort();
-    const processor = new SignInProbeProcessor(db, getDatabaseUrl(schema), {
-      ...config,
-      PER_MINUTE: 2,
-    });
-    await processor.start();
-    try {
+    await withProcessor({ PER_MINUTE: 2 }, async () => {
       for (let i = 0; i < 3; i++) {
-        await asApp(
-          (tx) => tx`
-            INSERT INTO sign_in_probes (imap_host, imap_port, imap_user, imap_password)
-            VALUES ('127.0.0.1', ${port}, ${`user${i}`}, ${password})
-          `,
-        );
+        const imap = { ...NOWHERE, host: "127.0.0.1", port, user: `user${i}` };
+        await asApp((tx) => tx`INSERT INTO sign_in_probes ${tx(probeRow({ imap }))}`);
       }
       await waitFor(
         async () => (await admin`SELECT 1 FROM sign_in_probes WHERE status = 'done'`).length === 2,
@@ -196,8 +225,6 @@ describe("sign_in_probes: lifetime and bounds", () => {
       await new Promise((r) => setTimeout(r, 500));
       const states = await admin`SELECT status FROM sign_in_probes ORDER BY created_at`;
       expect(states.map((s) => s.status)).toEqual(["done", "done", "pending"]);
-    } finally {
-      await processor.stop();
-    }
+    });
   });
 });

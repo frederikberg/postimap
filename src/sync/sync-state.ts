@@ -1,6 +1,8 @@
 import type { Kysely } from "kysely";
 import type { Database } from "../db/schema.js";
 import type { SyncTier } from "../imap/capabilities.js";
+import { type AccountSeal, LockedError } from "../keys/account-seal.js";
+import type { Failure } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 
 const log = createLogger("sync-state");
@@ -11,16 +13,17 @@ export interface SyncStateUpdate {
   foldersTotal?: number;
   messagesSynced?: bigint;
   errorCount?: number;
-  lastError?: string | null;
+  lastError?: Failure | null;
   isIncremental?: boolean;
 }
 
 /** UPSERT sync_state for an account after a sync cycle */
 export async function updateSyncState(
   db: Kysely<Database>,
-  accountId: string,
+  seal: AccountSeal,
   update: SyncStateUpdate,
 ): Promise<void> {
+  const accountId = seal.accountId;
   try {
     const now = new Date();
     const values: Record<string, unknown> = {
@@ -33,7 +36,12 @@ export async function updateSyncState(
     if (update.foldersTotal !== undefined) values.folders_total = update.foldersTotal;
     if (update.messagesSynced !== undefined) values.messages_synced = String(update.messagesSynced);
     if (update.errorCount !== undefined) values.error_count = update.errorCount;
-    if (update.lastError !== undefined) values.last_error = update.lastError;
+    const lastError = update.lastError && {
+      last_error: seal.sealText("sync_state.last_error", update.lastError.text),
+      last_error_class: update.lastError.errorClass,
+    };
+    const errorColumns = lastError ?? { last_error: null, last_error_class: null };
+    if (update.lastError !== undefined) Object.assign(values, errorColumns);
 
     if (update.isIncremental === true) {
       values.last_incr_sync = now;
@@ -51,7 +59,7 @@ export async function updateSyncState(
       updateSet.messages_synced = String(update.messagesSynced);
     }
     if (update.errorCount !== undefined) updateSet.error_count = update.errorCount;
-    if (update.lastError !== undefined) updateSet.last_error = update.lastError;
+    if (update.lastError !== undefined) Object.assign(updateSet, errorColumns);
     if (update.isIncremental === true) updateSet.last_incr_sync = now;
     if (update.isIncremental === false) updateSet.last_full_sync = now;
 
@@ -61,6 +69,7 @@ export async function updateSyncState(
       .onConflict((oc) => oc.column("account_id").doUpdateSet(updateSet as never))
       .execute();
   } catch (err) {
+    if (err instanceof LockedError) throw err;
     log.error({ err, accountId }, "Failed to update sync_state");
   }
 }

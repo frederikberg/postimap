@@ -14,6 +14,8 @@ import {
   insertMirroredFolder,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, openRows, sealRow, sealRows } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let db: Kysely<Database>;
@@ -45,19 +47,29 @@ beforeEach(async () => {
   folderId = randomUUID();
   otherFolderId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'queue-test', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
   await insertMirroredFolder(
     pgSql,
-    (tx) => tx`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox'),
-           (${otherFolderId}, ${accountId}, 'Archive', 'Archive', NULL)
-  `,
+    (tx) =>
+      tx`INSERT INTO folders ${tx(
+        sealRows("folders", [
+          {
+            id: folderId,
+            account_id: accountId,
+            imap_name: "INBOX",
+            display_name: "Inbox",
+            special_use: "inbox",
+          },
+          {
+            id: otherFolderId,
+            account_id: accountId,
+            imap_name: "Archive",
+            display_name: "Archive",
+            special_use: null,
+          },
+        ]),
+      )}`,
   );
 });
 
@@ -88,10 +100,7 @@ describe("PG sync_queue: transactional claim under real concurrency", () => {
     for (let i = 0; i < 5; i++) {
       const msgId = randomUUID();
       msgIds.push(msgId);
-      await pgSql`
-        INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-        VALUES (${msgId}, ${accountId}, ${folderId}, ${String(100 + i)}, ${`Msg ${i}`})
-      `;
+      await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: String(100 + i), subject: `Msg ${i}` }))}`;
       await pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
     }
 
@@ -136,10 +145,7 @@ describe("PG sync_queue: transactional claim under real concurrency", () => {
 
   test("a claimed entry is invisible to a second claim even without a race (status changed)", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '200')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "200" }))}`;
     await pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
 
     const first = await claimBatch(pgSql, 10);
@@ -153,10 +159,7 @@ describe("PG sync_queue: transactional claim under real concurrency", () => {
 describe("PG sync_queue: entry lifecycle", () => {
   test("new entries have status=pending, attempts=0, and next_retry_at <= now()", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '200', 'Lifecycle Test')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "200", subject: "Lifecycle Test" }))}`;
     await pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
 
     const rows = await pgSql`
@@ -179,41 +182,59 @@ describe("PG sync_queue: a renumbered folder invalidates what was queued against
     // silently, and destructively for a move or a delete.
     const flagged = randomUUID();
     const moved = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject) VALUES
-        (${flagged}, ${accountId}, ${folderId}, '10', 'Flag me'),
-        (${moved}, ${accountId}, ${folderId}, '11', 'Move me')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(
+      sealRows("messages", [
+        {
+          id: flagged,
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "10",
+          subject: "Flag me",
+        },
+        {
+          id: moved,
+          account_id: accountId,
+          folder_id: folderId,
+          imap_uid: "11",
+          subject: "Move me",
+        },
+      ]),
+    )}`;
     await pgSql`UPDATE messages SET is_seen = true WHERE id = ${flagged}`;
     await pgSql`
       UPDATE messages SET folder_id = ${otherFolderId}, imap_uid = NULL WHERE id = ${moved}
     `;
 
-    const count = await invalidateFolderQueue(db, folderId);
+    const count = await invalidateFolderQueue(db, sealOf(accountId), folderId);
     expect(count).toBe(2);
 
-    const rows = await pgSql<{ status: string; error: string | null }[]>`
-      SELECT status, error FROM sync_queue WHERE account_id = ${accountId}
-    `;
+    const rows = await openRows(
+      "sync_queue",
+      pgSql`SELECT * FROM sync_queue WHERE account_id = ${accountId}`,
+    );
     expect(rows).toHaveLength(2);
     for (const row of rows) {
       expect(row.status).toBe("dead");
-      expect(row.error).toContain("UIDVALIDITY");
+      expect(row.error).toContain("renumbered");
     }
+
+    // The consumer learns of both, and the moved message's row in the destination goes: the
+    // server still has the message where it was, and it is mirrored there again.
+    const notices = await pgSql`SELECT action FROM sync_notifications ORDER BY action`;
+    expect(notices.map((n) => n.action)).toEqual(["flag_add", "move"]);
+    const [placeholder] = await pgSql`SELECT expunged_at FROM messages WHERE id = ${moved}`;
+    expect(placeholder.expunged_at).not.toBeNull();
   });
 
   test("a move INTO the renumbered folder is left alone", async () => {
     // Its source UID lives in another folder, which the renumbering did not touch.
     const incoming = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${incoming}, ${accountId}, ${otherFolderId}, '30', 'Incoming')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: incoming, account_id: accountId, folder_id: otherFolderId, imap_uid: "30", subject: "Incoming" }))}`;
     await pgSql`
       UPDATE messages SET folder_id = ${folderId}, imap_uid = NULL WHERE id = ${incoming}
     `;
 
-    const count = await invalidateFolderQueue(db, folderId);
+    const count = await invalidateFolderQueue(db, sealOf(accountId), folderId);
     expect(count).toBe(0);
 
     const [row] = await pgSql<{ status: string }[]>`
@@ -224,14 +245,11 @@ describe("PG sync_queue: a renumbered folder invalidates what was queued against
 
   test("an entry that has already finished is not resurrected as dead", async () => {
     const done = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${done}, ${accountId}, ${folderId}, '40', 'Already done')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: done, account_id: accountId, folder_id: folderId, imap_uid: "40", subject: "Already done" }))}`;
     await pgSql`UPDATE messages SET is_seen = true WHERE id = ${done}`;
     await pgSql`UPDATE sync_queue SET status = 'completed' WHERE message_id = ${done}`;
 
-    expect(await invalidateFolderQueue(db, folderId)).toBe(0);
+    expect(await invalidateFolderQueue(db, sealOf(accountId), folderId)).toBe(0);
 
     const [row] = await pgSql<{ status: string }[]>`
       SELECT status FROM sync_queue WHERE message_id = ${done}
@@ -243,10 +261,7 @@ describe("PG sync_queue: a renumbered folder invalidates what was queued against
 describe("PG loop guard: queue-aware UID sets", () => {
   test("getPendingOutboundUids includes a failed entry awaiting retry, not only pending/processing", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '50', 'Flag retry')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "50", subject: "Flag retry" }))}`;
     await pgSql`UPDATE messages SET is_seen = true WHERE id = ${msgId}`;
     await pgSql`UPDATE sync_queue SET status = 'failed' WHERE message_id = ${msgId}`;
 
@@ -256,10 +271,7 @@ describe("PG loop guard: queue-aware UID sets", () => {
 
   test("getQueuedFolderUids includes an app-expunged message whose delete is still queued", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '60', 'Expunge me')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "60", subject: "Expunge me" }))}`;
     await pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${msgId}`;
 
     const uids = await getQueuedFolderUids(db, accountId, folderId);
@@ -268,10 +280,7 @@ describe("PG loop guard: queue-aware UID sets", () => {
 
   test("getQueuedFolderUids includes a pending move's source UID for the folder it is leaving, not its destination", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '70', 'Move me')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "70", subject: "Move me" }))}`;
     await pgSql`
       UPDATE messages SET folder_id = ${otherFolderId}, imap_uid = NULL WHERE id = ${msgId}
     `;
@@ -287,10 +296,7 @@ describe("PG loop guard: queue-aware UID sets", () => {
 
   test("a completed queue entry contributes nothing", async () => {
     const msgId = randomUUID();
-    await pgSql`
-      INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-      VALUES (${msgId}, ${accountId}, ${folderId}, '80', 'Settled')
-    `;
+    await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: msgId, account_id: accountId, folder_id: folderId, imap_uid: "80", subject: "Settled" }))}`;
     await pgSql`UPDATE messages SET expunged_at = now() WHERE id = ${msgId}`;
     await pgSql`UPDATE sync_queue SET status = 'completed' WHERE message_id = ${msgId}`;
 

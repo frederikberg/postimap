@@ -7,6 +7,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, nameHash, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let pgSql: postgres.Sql;
 let schema: string;
@@ -41,21 +43,11 @@ beforeEach(async () => {
   folderId = randomUUID();
   messageId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, 'grants-test', '127.0.0.1', 11143, 'test@test.local',
-      ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject)
-    VALUES (${messageId}, ${accountId}, ${folderId}, '1', 'Grants Test')
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: messageId, account_id: accountId, folder_id: folderId, imap_uid: "1", subject: "Grants Test" }))}`;
 });
 
 /** Runs `fn` as postimap_app; always rolls back so attempts never persist. */
@@ -87,27 +79,23 @@ describe("postimap_app grants: allowed writes", () => {
 
   test("can INSERT a new account", async () => {
     await asAppRole(async (tx) => {
-      await expect(
-        tx`
-          INSERT INTO accounts (name, imap_host, imap_port, imap_user, imap_password)
-          VALUES ('app-created', 'h', 993, 'u', ${Buffer.from([0x00])})
-        `,
-      ).resolves.toBeDefined();
+      await expect(insertAccount(tx, {})).resolves.toBeDefined();
     });
   });
 
   test("can UPDATE the granted account columns", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`UPDATE accounts SET is_active = false, name = 'renamed' WHERE id = ${accountId}`,
+        tx`UPDATE accounts SET is_active = false, name = ${sealOf(accountId).sealText("account.name", "renamed")} WHERE id = ${accountId}`,
       ).resolves.toBeDefined();
     });
   });
 
-  test("can UPDATE accounts.imap_user", async () => {
+  test("can UPDATE accounts.connection", async () => {
     await asAppRole(async (tx) => {
+      const connection = sealOf(accountId).sealJson("account.connection", {});
       await expect(
-        tx`UPDATE accounts SET imap_user = 'renamed@test.local' WHERE id = ${accountId}`,
+        tx`UPDATE accounts SET connection = ${connection} WHERE id = ${accountId}`,
       ).resolves.toBeDefined();
     });
   });
@@ -143,37 +131,22 @@ describe("postimap_app grants: allowed writes", () => {
       // id and max_attempts stay insertable: a consumer picking its own primary key can
       // attach a file before the row is claimed, and a row may need a tighter retry cap.
       await expect(
-        tx`
-          INSERT INTO outbox (id, account_id, kind, max_attempts)
-          VALUES (${outboxId}, ${accountId}, 'draft', 2)
-        `,
+        tx`INSERT INTO outbox ${tx(sealRow("outbox", { id: outboxId, account_id: accountId, kind: "draft", max_attempts: 2 }))}`,
       ).resolves.toBeDefined();
-      await expect(
-        tx`INSERT INTO outbox_attachments (outbox_id, filename) VALUES (${outboxId}, 'a.txt')`,
-      ).resolves.toBeDefined();
-    });
-  });
-
-  test("can INSERT an outbox_attachments row naming content_id", async () => {
-    await asAppRole(async (tx) => {
-      const outboxId = randomUUID();
-      await tx`INSERT INTO outbox (id, account_id, kind) VALUES (${outboxId}, ${accountId}, 'draft')`;
-      await expect(
-        tx`
-          INSERT INTO outbox_attachments (outbox_id, filename, content_type, content_id)
-          VALUES (${outboxId}, 'logo.png', 'image/png', 'logo@inline')
-        `,
-      ).resolves.toBeDefined();
+      const seal = sealOf(accountId);
+      const file = {
+        outbox_id: outboxId,
+        meta: seal.sealJson("outbox_attachment.meta", { filename: "a.txt" }),
+        data: seal.seal("attachment.data", Buffer.from("a")),
+      };
+      await expect(tx`INSERT INTO outbox_attachments ${tx(file)}`).resolves.toBeDefined();
     });
   });
 
   test("can INSERT an outbox row naming replaces_message_id", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`
-          INSERT INTO outbox (account_id, kind, replaces_message_id)
-          VALUES (${accountId}, 'draft', ${messageId})
-        `,
+        tx`INSERT INTO outbox ${tx(sealRow("outbox", { account_id: accountId, kind: "draft", replaces_message_id: messageId }))}`,
       ).resolves.toBeDefined();
     });
   });
@@ -181,11 +154,7 @@ describe("postimap_app grants: allowed writes", () => {
   test("can INSERT an outbox row of kind = 'append' naming raw_source, target_folder_id, flags, internal_date", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`
-          INSERT INTO outbox (account_id, kind, raw_source, target_folder_id, flags, internal_date)
-          VALUES (${accountId}, 'append', ${Buffer.from("Subject: x\r\n\r\nBody")},
-            ${folderId}, ARRAY['\\Seen','Archived'], '2024-01-01T00:00:00Z')
-        `,
+        tx`INSERT INTO outbox ${tx(sealRow("outbox", { account_id: accountId, kind: "append", raw_source: Buffer.from("Subject: x\r\n\r\nBody"), target_folder_id: folderId, flags: ["\\Seen", "Archived"], internal_date: "2024-01-01T00:00:00Z" }))}`,
       ).resolves.toBeDefined();
     });
   });
@@ -193,10 +162,7 @@ describe("postimap_app grants: allowed writes", () => {
   test("can INSERT a new folder (create)", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`
-          INSERT INTO folders (account_id, imap_name, display_name)
-          VALUES (${accountId}, 'Custom', 'My folder')
-        `,
+        tx`INSERT INTO folders ${tx(sealRow("folders", { account_id: accountId, imap_name: "Custom", display_name: "My folder" }))}`,
       ).resolves.toBeDefined();
     });
   });
@@ -204,7 +170,7 @@ describe("postimap_app grants: allowed writes", () => {
   test("can UPDATE folders.display_name and folders.deleted_at", async () => {
     await asAppRole(async (tx) => {
       await expect(
-        tx`UPDATE folders SET display_name = 'Renamed label' WHERE id = ${folderId}`,
+        tx`UPDATE folders SET display_name = ${sealOf(accountId).sealText("folder.display_name", "renamed")} WHERE id = ${folderId}`,
       ).resolves.toBeDefined();
       await expect(
         tx`UPDATE folders SET deleted_at = now() WHERE id = ${folderId}`,
@@ -214,11 +180,7 @@ describe("postimap_app grants: allowed writes", () => {
 
   test("can SELECT and acknowledge a sync_notifications row", async () => {
     const notificationId = (
-      await pgSql`
-        INSERT INTO sync_notifications (account_id, action, folder_id, error)
-        VALUES (${accountId}, 'send', ${folderId}, 'SMTP refused')
-        RETURNING id
-      `
+      await pgSql`INSERT INTO sync_notifications ${pgSql(sealRow("sync_notifications", { account_id: accountId, action: "send", folder_id: folderId, error: "SMTP refused" }))} RETURNING id`
     )[0].id;
 
     await asAppRole(async (tx) => {
@@ -233,9 +195,9 @@ describe("postimap_app grants: allowed writes", () => {
 });
 
 describe("postimap_app grants: forbidden writes", () => {
-  test("cannot UPDATE a message column outside the grant list (e.g. subject)", async () => {
+  test("cannot UPDATE a message column outside the grant list (e.g. envelope)", async () => {
     await expect(
-      asAppRole((tx) => tx`UPDATE messages SET subject = 'hacked' WHERE id = ${messageId}`),
+      asAppRole((tx) => tx`UPDATE messages SET envelope = envelope WHERE id = ${messageId}`),
     ).rejects.toThrow(/permission denied/i);
   });
 
@@ -243,7 +205,7 @@ describe("postimap_app grants: forbidden writes", () => {
     await expect(
       asAppRole(
         (tx) =>
-          tx`INSERT INTO messages (account_id, folder_id, imap_uid) VALUES (${accountId}, ${folderId}, '2')`,
+          tx`INSERT INTO messages ${tx(sealRow("messages", { account_id: accountId, folder_id: folderId, imap_uid: "2" }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
   });
@@ -262,37 +224,30 @@ describe("postimap_app grants: forbidden writes", () => {
     await expect(
       asAppRole(
         (tx) =>
-          tx`INSERT INTO outbox (account_id, kind, status) VALUES (${accountId}, 'draft', 'sent')`,
+          tx`INSERT INTO outbox ${tx(sealRow("outbox", { account_id: accountId, kind: "draft", status: "sent" }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole(
         (tx) =>
-          tx`INSERT INTO outbox (account_id, kind, attempts) VALUES (${accountId}, 'draft', 3)`,
+          tx`INSERT INTO outbox ${tx(sealRow("outbox", { account_id: accountId, kind: "draft", attempts: 3 }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole(
         (tx) =>
-          tx`INSERT INTO outbox (account_id, kind, sent_at) VALUES (${accountId}, 'draft', now())`,
+          tx`INSERT INTO outbox ${tx(sealRow("outbox", { account_id: accountId, kind: "draft", sent_at: tx`now()` }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
   });
 
   test("cannot UPDATE any of the append columns once the row exists", async () => {
     const outboxId = (
-      await pgSql`
-        INSERT INTO outbox (account_id, kind, raw_source, target_folder_id)
-        VALUES (${accountId}, 'append', ${Buffer.from("Subject: x\r\n\r\nBody")}, ${folderId})
-        RETURNING id
-      `
+      await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { account_id: accountId, kind: "append", raw_source: Buffer.from("Subject: x\r\n\r\nBody"), target_folder_id: folderId }))} RETURNING id`
     )[0].id;
 
     await expect(
-      asAppRole(
-        (tx) =>
-          tx`UPDATE outbox SET raw_source = ${Buffer.from("tampered")} WHERE id = ${outboxId}`,
-      ),
+      asAppRole((tx) => tx`UPDATE outbox SET raw_source = NULL WHERE id = ${outboxId}`),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole(
@@ -300,41 +255,17 @@ describe("postimap_app grants: forbidden writes", () => {
       ),
     ).rejects.toThrow(/permission denied/i);
     await expect(
-      asAppRole((tx) => tx`UPDATE outbox SET flags = ARRAY['\\Seen'] WHERE id = ${outboxId}`),
+      asAppRole((tx) => tx`UPDATE outbox SET draft = NULL WHERE id = ${outboxId}`),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole((tx) => tx`UPDATE outbox SET internal_date = now() WHERE id = ${outboxId}`),
     ).rejects.toThrow(/permission denied/i);
   });
 
-  test("cannot UPDATE accounts.imap_host or imap_port -- a different server is a different mailbox", async () => {
-    await expect(
-      asAppRole(
-        (tx) => tx`UPDATE accounts SET imap_host = 'other.test.local' WHERE id = ${accountId}`,
-      ),
-    ).rejects.toThrow(/permission denied/i);
-    await expect(
-      asAppRole((tx) => tx`UPDATE accounts SET imap_port = 993 WHERE id = ${accountId}`),
-    ).rejects.toThrow(/permission denied/i);
-  });
-
   test("cannot INSERT the PostIMAP-managed columns of an account", async () => {
-    await expect(
-      asAppRole(
-        (tx) => tx`
-          INSERT INTO accounts (name, imap_host, imap_port, imap_user, imap_password, state)
-          VALUES ('sneaky', 'h', 993, 'u', ${Buffer.from([0x00])}, 'active')
-        `,
-      ),
-    ).rejects.toThrow(/permission denied/i);
-    await expect(
-      asAppRole(
-        (tx) => tx`
-          INSERT INTO accounts (name, imap_host, imap_port, imap_user, imap_password, capabilities)
-          VALUES ('sneaky', 'h', 993, 'u', ${Buffer.from([0x00])}, '{}'::jsonb)
-        `,
-      ),
-    ).rejects.toThrow(/permission denied/i);
+    await expect(asAppRole((tx) => insertAccount(tx, { state: "active" }))).rejects.toThrow(
+      /permission denied/i,
+    );
   });
 
   test("cannot touch sync_queue at all", async () => {
@@ -358,7 +289,10 @@ describe("postimap_app grants: forbidden writes", () => {
     // consumer's own UI). Everything else on the row is IMAP state or bookkeeping --
     // imap_name most of all, since a rename cascades to every child folder.
     await expect(
-      asAppRole((tx) => tx`UPDATE folders SET imap_name = 'hacked' WHERE id = ${folderId}`),
+      asAppRole(
+        (tx) =>
+          tx`UPDATE folders SET imap_name_hash = ${nameHash(accountId, "hacked")} WHERE id = ${folderId}`,
+      ),
     ).rejects.toThrow(/permission denied/i);
     await expect(
       asAppRole((tx) => tx`UPDATE folders SET uidnext = 42 WHERE id = ${folderId}`),
@@ -383,23 +317,19 @@ describe("postimap_app grants: forbidden writes", () => {
     await expect(
       asAppRole(
         (tx) =>
-          tx`INSERT INTO sync_notifications (account_id, action) VALUES (${accountId}, 'send')`,
+          tx`INSERT INTO sync_notifications ${tx(sealRow("sync_notifications", { account_id: accountId, action: "send" }))}`,
       ),
     ).rejects.toThrow(/permission denied/i);
 
     const notificationId = (
-      await pgSql`
-        INSERT INTO sync_notifications (account_id, action, folder_id, error)
-        VALUES (${accountId}, 'send', ${folderId}, 'SMTP refused')
-        RETURNING id
-      `
+      await pgSql`INSERT INTO sync_notifications ${pgSql(sealRow("sync_notifications", { account_id: accountId, action: "send", folder_id: folderId, error: "SMTP refused" }))} RETURNING id`
     )[0].id;
 
     // The row still renders the server's message after the fact -- a consumer marking a
     // notification "not actually an error" would defeat the point of it.
     await expect(
       asAppRole(
-        (tx) => tx`UPDATE sync_notifications SET error = 'edited' WHERE id = ${notificationId}`,
+        (tx) => tx`UPDATE sync_notifications SET error = NULL WHERE id = ${notificationId}`,
       ),
     ).rejects.toThrow(/permission denied/i);
   });

@@ -11,7 +11,7 @@ export interface Attendee {
   rsvp: boolean | null;
 }
 
-/** The PostIMAP-managed columns derived from `dav_objects.data`. Never written back into it. */
+/** What the PostIMAP-managed columns and the envelope are made of, derived from `dav_objects.data`. Never written back into it. */
 export interface ParsedDavObject {
   uid: string | null;
   component: "VEVENT" | "VTODO" | "VJOURNAL" | "VCARD" | null;
@@ -27,6 +27,8 @@ export interface ParsedDavObject {
   organizer: string | null;
   attendees: Attendee[] | null;
   emails: string[] | null;
+  /** A contact that is a list of contacts. */
+  isGroup: boolean;
   lastModified: Date | null;
 }
 
@@ -45,6 +47,7 @@ const EMPTY: ParsedDavObject = {
   organizer: null,
   attendees: null,
   emails: null,
+  isGroup: false,
   lastModified: null,
 };
 
@@ -164,12 +167,20 @@ export function parseCalendarObject(data: string): ParsedDavObject {
       organizer: organizerValue,
       attendees: attendeesFrom(master),
       emails: null,
+      isGroup: false,
       lastModified,
     };
   } catch (err) {
     log.warn({ err }, "Failed to parse a calendar object");
     return EMPTY;
   }
+}
+
+/** vCard 4 says KIND:group; Apple's cards, which are version 3, say it in a property of their own. */
+function isGroupCard(card: ICAL.Component): boolean {
+  return ["kind", "x-addressbookserver-kind"].some(
+    (name) => String(card.getFirstPropertyValue(name) ?? "").toLowerCase() === "group",
+  );
 }
 
 /** Parse a VCARD resource. */
@@ -190,6 +201,7 @@ export function parseAddressObject(data: string): ParsedDavObject {
       component: "VCARD",
       summary: asString(comp.getFirstPropertyValue("fn")),
       emails: emails.length > 0 ? emails : null,
+      isGroup: isGroupCard(comp),
       lastModified,
     };
   } catch (err) {

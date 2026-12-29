@@ -13,6 +13,8 @@ import {
   getDatabaseUrl,
   insertMirroredFolder,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 import { waitFor } from "../../setup/wait-for.js";
 
 interface LogRecord {
@@ -86,6 +88,7 @@ function makeProcessor(getImapClient: (accountId: string) => ImapClient): Outbox
     STALL_MS,
     0,
     true,
+    sealOf,
   );
   processors.push(processor);
   return processor;
@@ -100,34 +103,24 @@ const appendLands = () => fakeImapClient(async () => ({ destination: "Drafts" })
 
 async function createAccount(): Promise<string> {
   const accountId = randomUUID();
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${accountId}, '127.0.0.1', 1, ${`${accountId}@test.local`},
-      ${Buffer.from([0x00])}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
   await insertMirroredFolder(
     pgSql,
-    (tx) => tx`
-      INSERT INTO folders (account_id, imap_name, display_name, special_use)
-      VALUES (${accountId}, 'Drafts', 'Drafts', 'drafts')
-    `,
+    (tx) =>
+      tx`INSERT INTO folders ${tx(sealRow("folders", { account_id: accountId, imap_name: "Drafts", display_name: "Drafts", special_use: "drafts" }))}`,
   );
   return accountId;
 }
 
 async function insertDraft(accountId: string, subject: string): Promise<string> {
   const [row] = await pgSql<{ id: string }[]>`
-    INSERT INTO outbox (account_id, kind, to_addrs, subject, body_text)
-    VALUES (${accountId}, 'draft', ${pgSql.json(["someone@test.local"])}, ${subject}, 'body')
-    RETURNING id
+    INSERT INTO outbox ${pgSql(sealRow("outbox", { account_id: accountId, kind: "draft", to_addrs: ["someone@test.local"], subject, body_text: "body" }))} RETURNING id
   `;
   return row.id;
 }
 
 async function outboxRow(id: string) {
-  const [row] = await pgSql<{ status: string; attempts: number; error: string | null }[]>`
-    SELECT status, attempts, error FROM outbox WHERE id = ${id}
-  `;
+  const [row] = await openRows("outbox", pgSql`SELECT * FROM outbox WHERE id = ${id}`);
   return row;
 }
 

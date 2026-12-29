@@ -13,6 +13,8 @@ import {
   testCapabilities,
   waitFor,
 } from "../../setup/e2e-helpers.js";
+import { openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 let middleId: string;
@@ -66,6 +68,7 @@ function makeProcessor(): OutboundProcessor {
     60_000,
     60_000,
     5,
+    sealOf,
   );
 }
 
@@ -104,10 +107,7 @@ async function seedMessage(subject: string): Promise<{ id: string; uid: number }
   }
 
   const id = randomUUID();
-  await ctx.pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, message_id)
-    VALUES (${id}, ${ctx.accountId}, ${ctx.folderId}, ${String(uid)}, ${subject}, ${headerId})
-  `;
+  await ctx.pgSql`INSERT INTO messages ${ctx.pgSql(sealRow("messages", { id, account_id: ctx.accountId, folder_id: ctx.folderId, imap_uid: String(uid), subject, message_id: headerId }))}`;
   await ctx.pgSql`DELETE FROM sync_queue WHERE account_id = ${ctx.accountId}`;
   return { id, uid };
 }
@@ -228,9 +228,12 @@ describe("E2E: several operations on one message before the queue drains", () =>
     expect(await subjectsIn("Middle")).toContain(subject);
     expect(await subjectsIn("Final")).not.toContain(subject);
 
-    const dead = await ctx.pgSql`
-      SELECT id, error FROM sync_queue WHERE account_id = ${ctx.accountId} AND status = 'dead'
-    `;
+    const dead = await openRows(
+      "sync_queue",
+      ctx.pgSql`
+      SELECT * FROM sync_queue WHERE account_id = ${ctx.accountId} AND status = 'dead'
+    `,
+    );
     expect(dead).toHaveLength(0);
 
     const [row] = await ctx.pgSql<{ imap_uid: string | null }[]>`

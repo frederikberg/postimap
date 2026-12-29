@@ -12,6 +12,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 /**
  * updateFlags() is what a stale CONDSTORE/QRESYNC modseq baseline (see change-detector.ts)
@@ -53,21 +55,11 @@ beforeEach(async () => {
   accountId = randomUUID();
   folderId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${`update-flags-noop-${randomUUID().slice(0, 8)}`}, '127.0.0.1', 11143,
-      'test@test.local', ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 
-  await pgSql`
-    INSERT INTO messages (id, account_id, folder_id, imap_uid, subject, from_addr)
-    VALUES (${randomUUID()}, ${accountId}, ${folderId}, ${imapUid}, 'Test Subject', 'from@test.local')
-  `;
+  await pgSql`INSERT INTO messages ${pgSql(sealRow("messages", { id: randomUUID(), account_id: accountId, folder_id: folderId, imap_uid: imapUid, subject: "Test Subject", from_addr: "from@test.local" }))}`;
 });
 
 async function readRow(): Promise<{ xmin: string; is_seen: boolean; modseq: string | null }> {
@@ -81,12 +73,16 @@ async function readRow(): Promise<{ xmin: string; is_seen: boolean; modseq: stri
 
 describe("updateFlags: redelivered state costs no write", () => {
   test("the exact same flags and modseq, delivered twice, rewrites the row only once", async () => {
-    await updateFlags(db, folderId, [{ uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) }]);
+    await updateFlags(db, sealOf(accountId), folderId, [
+      { uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) },
+    ]);
     const afterFirst = await readRow();
     expect(afterFirst.is_seen).toBe(true);
     expect(afterFirst.modseq).toBe("5");
 
-    await updateFlags(db, folderId, [{ uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) }]);
+    await updateFlags(db, sealOf(accountId), folderId, [
+      { uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) },
+    ]);
     const afterRepeat = await readRow();
 
     // Same tuple version -- Postgres never executed a second physical UPDATE.
@@ -99,10 +95,14 @@ describe("updateFlags: redelivered state costs no write", () => {
     // A flag this table doesn't track (e.g. \Recent) can bump a message's modseq on its
     // own -- that value feeds outbound's CONDSTORE UNCHANGEDSINCE guard (flag-sync.ts), so
     // it must never be left stale just because nothing we store changed.
-    await updateFlags(db, folderId, [{ uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) }]);
+    await updateFlags(db, sealOf(accountId), folderId, [
+      { uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) },
+    ]);
     const afterFirst = await readRow();
 
-    await updateFlags(db, folderId, [{ uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(6) }]);
+    await updateFlags(db, sealOf(accountId), folderId, [
+      { uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(6) },
+    ]);
     const afterAdvance = await readRow();
 
     expect(afterAdvance.xmin).not.toBe(afterFirst.xmin);
@@ -110,10 +110,12 @@ describe("updateFlags: redelivered state costs no write", () => {
   });
 
   test("a genuine flag change always writes", async () => {
-    await updateFlags(db, folderId, [{ uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) }]);
+    await updateFlags(db, sealOf(accountId), folderId, [
+      { uid: 100, flags: new Set(["\\Seen"]), modseq: BigInt(5) },
+    ]);
     const afterFirst = await readRow();
 
-    await updateFlags(db, folderId, [
+    await updateFlags(db, sealOf(accountId), folderId, [
       { uid: 100, flags: new Set(["\\Seen", "\\Flagged"]), modseq: BigInt(5) },
     ]);
     const afterChange = await readRow();

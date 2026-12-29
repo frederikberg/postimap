@@ -36,6 +36,30 @@ database:
   # backfill of any length is unaffected
   query_timeout_seconds: 300
 
+keeper:
+  # The key service that holds the unlocked keys of the people whose accounts are synced. No
+  # account runs without its keys; while they cannot be had it waits, state `locked`. One DNS
+  # name lists every copy of the keeper
+  host: keeper
+  port: 8090
+  # How this service proves itself: `secret` (a file both sides have; compose, a single host)
+  # or `kubernetes` (the pod's service-account token)
+  gate: secret
+  # gate = secret: the file with the keeper's secret for the sync role, at least 32 characters
+  secret_file: /run/keeper/sync
+  # gate = kubernetes: the projected token with the keeper's audience
+  token_file: /var/run/secrets/keeper/token
+  # gate = kubernetes: where this service shows the key the keeper seals to. The keeper
+  # connects to the pod's own address on this port, so it has to be one the install lists
+  recipient_port: 8091
+  # How often people who are locked are asked about, and held keys compared with the database
+  # in case a notification was missed
+  poll_seconds: 3
+  # A single request to a single copy
+  request_timeout_seconds: 5
+  # How long to keep asking while no copy can answer, before the account waits as `locked`
+  patience_seconds: 6
+
 imap:
   # Reject unauthorized TLS certificates (disable for self-signed certs in dev)
   tls_reject_unauthorized: true
@@ -106,6 +130,9 @@ retention:
   # unacknowledged notification is never removed by age -- it is the only record a
   # consumer has that one of its writes never reached the server
   notifications_days: 90
+  # Clear journal lines this many days after they were written. A consumer that has not read
+  # them by then is told so (journal_cursor_state) and starts over from the tables
+  journal_days: 30
   # Hard-delete tombstoned dav_objects this many days after they were deleted
   purge_dav_objects_after_days: 30
   # Hard-delete tombstoned dav_collections this many days after they were deleted
@@ -145,9 +172,3 @@ logging:
 health:
   # HTTP health check endpoint port
   port: 8090
-
-# Credential encryption key (hex-encoded 32-byte AES-256 key, 64 hex chars)
-# Optional -- imap_password/smtp_password are stored with a 1-byte format prefix; unset
-# means PostIMAP writes format 0x00 (plaintext UTF-8) instead of 0x01 (AES-256-GCM)
-# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-encryption_key: ${ENCRYPTION_KEY:-}

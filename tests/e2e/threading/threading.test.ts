@@ -8,6 +8,8 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
+import { withSubject } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
 
@@ -20,7 +22,8 @@ afterAll(async () => {
 });
 
 async function threadIdOf(subject: string): Promise<string> {
-  const rows = await ctx.pgSql`SELECT thread_id FROM messages WHERE subject = ${subject}`;
+  const rows =
+    await ctx.pgSql`SELECT thread_id FROM messages WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
   expect(rows).toHaveLength(1);
   return rows[0].thread_id;
 }
@@ -38,7 +41,7 @@ async function refreshSharedClient(): Promise<void> {
 }
 
 async function syncInbox() {
-  const inbound = new InboundSync(ctx.imapClient, ctx.db, ctx.accountId, testCapabilities);
+  const inbound = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
   const result = await inbound.syncFolder(ctx.folderId, "INBOX");
   expect(result.errors).toEqual([]);
   return result;

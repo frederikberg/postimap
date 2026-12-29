@@ -1,8 +1,11 @@
 import { type Kysely, sql } from "kysely";
 import type { Subscriber } from "pg-listen";
-import { decryptPassword } from "../crypto.js";
 import { createPgListener } from "../db/listener.js";
 import type { Database } from "../db/schema.js";
+import { LockedError } from "../keys/account-seal.js";
+import { type KeyService, OutdatedError } from "../keys/keeper-client.js";
+import { open, type SealKey, seal, sealKeyFromSecrets } from "../seal/codec.js";
+import type { ServerLogin } from "../sync/account-sync.js";
 import { createLogger } from "../util/logger.js";
 import { type ProbeOutcome, probeDav, probeImap, probeSmtp } from "./sign-in.js";
 
@@ -22,29 +25,38 @@ export interface SignInProbeConfig {
   IMAP_TLS_REJECT_UNAUTHORIZED: boolean;
   SMTP_TLS_REJECT_UNAUTHORIZED: boolean;
   DAV_TLS_REJECT_UNAUTHORIZED: boolean;
-  ENCRYPTION_KEY?: string;
 }
 
-/** A claimed row: the passwords are the ones read by the claim, already gone from the table. */
+/** What `request` holds. */
+interface ProbeRequest {
+  imap?: ServerLogin | null;
+  smtp?: ServerLogin | null;
+  dav?: { url: string; username: string; password: string } | null;
+}
+
+/** A claimed row, opened; the request is gone from the table by then. */
 interface ClaimedProbe {
   id: string;
-  imap_host: string | null;
-  imap_port: number | null;
-  imap_user: string | null;
-  imap_password: Buffer | null;
-  smtp_host: string | null;
-  smtp_port: number | null;
-  smtp_user: string | null;
-  smtp_password: Buffer | null;
-  dav_url: string | null;
-  dav_username: string | null;
-  dav_password: Buffer | null;
+  key: SealKey;
+  request: ProbeRequest;
+}
+
+interface PendingProbe {
+  id: string;
+  key_holder_id: string;
+  generation: string;
+  holder_key: string;
+  key_id: Buffer;
+  wrap_id: string;
+  wrapped: Buffer;
+  request: Buffer;
 }
 
 /**
  * Runs `sign_in_probes` rows: claims pending ones, tests each requested half against the
  * server it names, writes the result, and deletes every row once it is older than the
- * retention period.
+ * retention period. A row whose person is locked stays as it is until they unlock or the
+ * retention period ends.
  *
  * Bounded three ways because a consumer chooses the hosts: each half has a hard deadline,
  * at most CONCURRENCY probes run at once, and at most PER_MINUTE start in any sliding
@@ -64,11 +76,14 @@ export class SignInProbeProcessor {
   private running = 0;
   private starts: number[] = [];
   private inFlight = new Set<Promise<void>>();
+  /** Rows whose key was not to be had, with the time to ask again. */
+  private locked = new Map<string, number>();
 
   constructor(
     private db: Kysely<Database>,
     private databaseUrl: string,
     private config: SignInProbeConfig,
+    private keys: KeyService,
   ) {}
 
   async start(): Promise<void> {
@@ -170,137 +185,143 @@ export class SignInProbeProcessor {
   }
 
   /**
-   * Marks up to `limit` pending rows running and clears their passwords in the same
-   * statement that reads them, so a password is never on a row PostIMAP is working on.
+   * Open and claim up to `limit` pending rows. The claim removes the request in the same
+   * statement that marks the row running, so no login is on a row PostIMAP is working on.
+   * Each requested part reads `interrupted` from then on until its result replaces it.
    * A row older than the retention period is left for the sweep: whoever asked has given up.
    */
   private async claim(limit: number): Promise<ClaimedProbe[]> {
-    const result = await sql<ClaimedProbe>`
-      WITH claimed AS (
-        SELECT id, imap_password, smtp_password, dav_password
-        FROM sign_in_probes
-        WHERE status = 'pending'
-          AND created_at > now() - make_interval(secs => ${this.config.RETENTION_SECONDS})
-        ORDER BY created_at
-        LIMIT ${limit}
-        FOR UPDATE SKIP LOCKED
-      )
-      UPDATE sign_in_probes p
-      SET status = 'running', started_at = now(),
-          imap_password = NULL, smtp_password = NULL, dav_password = NULL
-      FROM claimed
-      WHERE p.id = claimed.id
-      RETURNING p.id,
-        p.imap_host, p.imap_port, p.imap_user, claimed.imap_password,
-        p.smtp_host, p.smtp_port, p.smtp_user, claimed.smtp_password,
-        p.dav_url, p.dav_username, claimed.dav_password
+    const now = Date.now();
+    for (const [id, until] of this.locked) if (until <= now) this.locked.delete(id);
+
+    const pending = await sql<PendingProbe>`
+      SELECT p.id, p.key_holder_id, h.generation, h.key_id AS holder_key,
+             p.key_id, p.wrap_id, p.wrapped, p.request
+      FROM sign_in_probes p JOIN key_holders h ON h.id = p.key_holder_id
+      WHERE p.status = 'pending'
+        AND p.created_at > now() - make_interval(secs => ${this.config.RETENTION_SECONDS})
+        AND p.id::text <> ALL (${sql.val([...this.locked.keys()])}::text[])
+      ORDER BY p.created_at
+      LIMIT ${limit}
     `.execute(this.db);
-    return result.rows;
+
+    const claimed: ClaimedProbe[] = [];
+    for (const row of pending.rows) {
+      let key: SealKey;
+      let request: ProbeRequest;
+      try {
+        key = await this.keyOf(row);
+        request = JSON.parse(open(key, row.request, "probe.request").toString("utf8"));
+      } catch (err) {
+        if (!(err instanceof LockedError || err instanceof OutdatedError)) {
+          log.error({ err, probeId: row.id }, "A sign-in probe does not open");
+        }
+        this.locked.set(row.id, now + this.config.POLL_SECONDS * 1_000);
+        this.drainAgain = true;
+        continue;
+      }
+      const asked = (part: unknown) => (part ? "interrupted" : null);
+      const mine = await this.db
+        .updateTable("sign_in_probes")
+        .set({
+          status: "running",
+          started_at: new Date(),
+          request: null,
+          imap_result: asked(request.imap),
+          smtp_result: asked(request.smtp),
+          dav_result: asked(request.dav),
+        })
+        .where("id", "=", row.id)
+        .where("status", "=", "pending")
+        .returning("id")
+        .executeTakeFirst();
+      if (mine) claimed.push({ id: row.id, key, request });
+    }
+    return claimed;
   }
 
-  private async run(probe: ClaimedProbe): Promise<void> {
+  private async keyOf(row: PendingProbe): Promise<SealKey> {
+    const [secret] = await this.keys.keys(
+      {
+        holderId: row.key_holder_id,
+        generation: Number(row.generation),
+        keyId: row.holder_key,
+      },
+      [{ id: row.wrap_id, wrapped: row.wrapped }],
+    );
+    const key = sealKeyFromSecrets(row.key_id, secret, secret);
+    secret.fill(0);
+    return key;
+  }
+
+  private async run({ id, key, request }: ClaimedProbe): Promise<void> {
     const timeoutMs = this.config.TIMEOUT_SECONDS * 1_000;
-    const [imap, smtp, dav] = await Promise.all([
-      probe.imap_host && probe.imap_port && probe.imap_user
-        ? this.half(probe.imap_password, (password) =>
-            probeImap({
-              host: probe.imap_host as string,
-              port: probe.imap_port as number,
-              user: probe.imap_user as string,
-              password,
-              tlsRejectUnauthorized: this.config.IMAP_TLS_REJECT_UNAUTHORIZED,
-              timeoutMs,
-            }),
-          )
-        : null,
-      probe.smtp_host && probe.smtp_port && probe.smtp_user
-        ? this.half(probe.smtp_password, (password) =>
-            probeSmtp({
-              host: probe.smtp_host as string,
-              port: probe.smtp_port as number,
-              user: probe.smtp_user as string,
-              password,
-              tlsRejectUnauthorized: this.config.SMTP_TLS_REJECT_UNAUTHORIZED,
-              timeoutMs,
-            }),
-          )
-        : null,
-      probe.dav_url && probe.dav_username
-        ? this.half(probe.dav_password, (password) =>
-            probeDav({
-              url: probe.dav_url as string,
-              username: probe.dav_username as string,
-              password,
-              tlsRejectUnauthorized: this.config.DAV_TLS_REJECT_UNAUTHORIZED,
-              timeoutMs,
-            }),
-          )
-        : null,
+    const { imap, smtp, dav } = request;
+    const [imapOutcome, smtpOutcome, davOutcome] = await Promise.all([
+      imap &&
+        probeImap({
+          ...imap,
+          tlsRejectUnauthorized: this.config.IMAP_TLS_REJECT_UNAUTHORIZED,
+          timeoutMs,
+        }),
+      smtp &&
+        probeSmtp({
+          ...smtp,
+          tlsRejectUnauthorized: this.config.SMTP_TLS_REJECT_UNAUTHORIZED,
+          timeoutMs,
+        }),
+      dav &&
+        probeDav({
+          ...dav,
+          tlsRejectUnauthorized: this.config.DAV_TLS_REJECT_UNAUTHORIZED,
+          timeoutMs,
+        }),
     ]);
 
+    const result = (part: unknown, outcome: ProbeOutcome | undefined) =>
+      part ? (outcome ? "failed" : "ok") : null;
+    const error = (outcome: ProbeOutcome | undefined) =>
+      outcome ? seal(key, Buffer.from(outcome.text), "probe.error") : null;
     await this.db
       .updateTable("sign_in_probes")
       .set({
         status: "done",
         finished_at: new Date(),
-        imap_result: imap?.result ?? null,
-        imap_error: imap?.error ?? null,
-        smtp_result: smtp?.result ?? null,
-        smtp_error: smtp?.error ?? null,
-        dav_result: dav?.result ?? null,
-        dav_error: dav?.error ?? null,
+        imap_result: result(imap, imapOutcome),
+        imap_error: error(imapOutcome),
+        imap_error_class: imapOutcome?.errorClass ?? null,
+        smtp_result: result(smtp, smtpOutcome),
+        smtp_error: error(smtpOutcome),
+        smtp_error_class: smtpOutcome?.errorClass ?? null,
+        dav_result: result(dav, davOutcome),
+        dav_error: error(davOutcome),
+        dav_error_class: davOutcome?.errorClass ?? null,
       })
-      .where("id", "=", probe.id)
+      .where("id", "=", id)
       .execute();
+    key.valueKey.fill(0);
 
     log.info(
-      { probeId: probe.id, imap: imap?.result, smtp: smtp?.result, dav: dav?.result },
+      {
+        probeId: id,
+        imap: imapOutcome?.errorClass,
+        smtp: smtpOutcome?.errorClass,
+        dav: davOutcome?.errorClass,
+      },
       "Sign-in probe finished",
     );
   }
 
-  /** Decrypts the claimed password and runs one half; a failure of either is that half's result. */
-  private async half(
-    stored: Buffer | null,
-    probe: (password: string) => Promise<ProbeOutcome>,
-  ): Promise<ProbeOutcome> {
-    let password: string;
-    try {
-      password = decryptPassword(stored ?? Buffer.alloc(0), this.config.ENCRYPTION_KEY);
-    } catch (err) {
-      // decryptPassword's messages name the format problem, never the bytes.
-      return { result: "failed", error: err instanceof Error ? err.message : String(err) };
-    }
-    try {
-      return await probe(password);
-    } catch (err) {
-      return { result: "failed", error: err instanceof Error ? err.message : String(err) };
-    }
-  }
-
   /**
-   * A row left running by a previous process: its passwords are already gone, so it cannot
-   * be retried, and every half it never finished says why.
+   * A row left running by a previous process: its request is gone, so it cannot be run
+   * again. The parts that never finished still read `interrupted`, which needs no key.
    */
   private async finishInterrupted(): Promise<void> {
-    const interrupted = "Interrupted by a restart of the service; run the probe again";
-    await sql`
-      UPDATE sign_in_probes
-      SET status = 'done', finished_at = now(),
-          imap_result = CASE WHEN imap_host IS NOT NULL AND imap_result IS NULL
-                             THEN 'failed' ELSE imap_result END,
-          imap_error  = CASE WHEN imap_host IS NOT NULL AND imap_result IS NULL
-                             THEN ${interrupted} ELSE imap_error END,
-          smtp_result = CASE WHEN smtp_host IS NOT NULL AND smtp_result IS NULL
-                             THEN 'failed' ELSE smtp_result END,
-          smtp_error  = CASE WHEN smtp_host IS NOT NULL AND smtp_result IS NULL
-                             THEN ${interrupted} ELSE smtp_error END,
-          dav_result  = CASE WHEN dav_url IS NOT NULL AND dav_result IS NULL
-                             THEN 'failed' ELSE dav_result END,
-          dav_error   = CASE WHEN dav_url IS NOT NULL AND dav_result IS NULL
-                             THEN ${interrupted} ELSE dav_error END
-      WHERE status = 'running'
-    `.execute(this.db);
+    await this.db
+      .updateTable("sign_in_probes")
+      .set({ status: "done", finished_at: new Date() })
+      .where("status", "=", "running")
+      .execute();
   }
 
   /** Deletes every row older than the retention period, finished or not. */

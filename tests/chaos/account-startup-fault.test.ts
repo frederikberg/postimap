@@ -19,6 +19,7 @@ import {
   getDatabaseUrl,
 } from "../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../setup/mailserver-admin.js";
+import { insertAccount, openRows } from "../setup/sealed-fixtures.js";
 
 // Same proxy as network-partition.test.ts -- these are the only two toxiproxy listen
 // ports the container exposes, and chaos test files run sequentially in one fork, so
@@ -92,11 +93,20 @@ describe("Chaos: account startup fault injection", () => {
     const accountId = randomUUID();
     // Format-versioned credential (see docs/consumer-contract.md): 0x00 prefix = plaintext.
     const formattedPassword = Buffer.concat([Buffer.from([0x00]), Buffer.from(env.MAIL_PASSWORD)]);
-    await pgSql`
-        INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-        VALUES (${accountId}, ${testEmail}, ${env.TOXIPROXY_HOST}, ${PROXY_HOST_PORT},
-          ${testEmail}, ${formattedPassword}, true, 'created')
-      `;
+    await insertAccount(pgSql, {
+      id: accountId,
+      is_active: true,
+      state: "created",
+      connection: {
+        imap: {
+          host: env.TOXIPROXY_HOST,
+          port: PROXY_HOST_PORT,
+          user: testEmail,
+          password: formattedPassword,
+        },
+        smtp: null,
+      },
+    });
 
     // Cuts every downstream byte shortly after the proxy accepts the connection --
     // long enough for connect()+login to usually finish, short enough to kill the
@@ -124,7 +134,7 @@ describe("Chaos: account startup fault injection", () => {
         IMAP_TLS_REJECT_UNAUTHORIZED: false,
         IDLE_FOLDERS: ["INBOX"],
       },
-      getDatabaseUrl(schema),
+      vault,
       stubOutboundProcessor(),
       stubOutboxProcessor(),
     );
@@ -135,7 +145,7 @@ describe("Chaos: account startup fault injection", () => {
 
       expect(accountSync.getState()).toBe("error");
 
-      const row = await pgSql`SELECT state, state_error FROM accounts WHERE id = ${accountId}`;
+      const row = await openRows("accounts", pgSql`SELECT * FROM accounts WHERE id = ${accountId}`);
       expect(row[0].state).toBe("error");
       expect(row[0].state_error).toBeTruthy();
 

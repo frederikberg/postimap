@@ -13,6 +13,8 @@ import {
   dropTestSchema,
   truncateAll,
 } from "../../setup/pg-helpers.js";
+import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
+import { sealOf } from "../../setup/test-keys.js";
 
 /**
  * Two shapes of message content that PostgreSQL cannot store as-is: a NUL byte anywhere in
@@ -49,16 +51,9 @@ beforeEach(async () => {
   accountId = randomUUID();
   folderId = randomUUID();
 
-  await pgSql`
-    INSERT INTO accounts (id, name, imap_host, imap_port, imap_user, imap_password, is_active, state)
-    VALUES (${accountId}, ${`boundary-test-${randomUUID().slice(0, 8)}`}, '127.0.0.1', 11143,
-      'test@test.local', ${Buffer.from("pass")}, true, 'active')
-  `;
+  await insertAccount(pgSql, { id: accountId, is_active: true, state: "active" });
 
-  await pgSql`
-    INSERT INTO folders (id, account_id, imap_name, display_name, special_use)
-    VALUES (${folderId}, ${accountId}, 'INBOX', 'Inbox', 'inbox')
-  `;
+  await pgSql`INSERT INTO folders ${pgSql(sealRow("folders", { id: folderId, account_id: accountId, imap_name: "INBOX", display_name: "Inbox", special_use: "inbox" }))}`;
 });
 
 /**
@@ -104,73 +99,20 @@ describe("message-sync: storing content PostgreSQL previously refused", () => {
     );
 
     const client = fakeImapClient(new Map([[uid, raw]]));
-    const stored = await fetchAndStoreMessages(client, db, accountId, folderId, [uid]);
+    const stored = await fetchAndStoreMessages(client, db, sealOf(accountId), folderId, [uid]);
     expect(stored).toBe(1);
 
-    const rows = await pgSql`
-      SELECT subject, body_text FROM messages
+    const rows = await openRows(
+      "messages",
+      pgSql`
+      SELECT * FROM messages
       WHERE folder_id = ${folderId} AND imap_uid = ${String(uid)}
-    `;
+    `,
+    );
     expect(rows).toHaveLength(1);
     expect(rows[0].subject).not.toContain(NUL);
     expect(rows[0].subject).toContain(`HelloWorld ${tag}`);
     expect(rows[0].body_text).not.toContain(NUL);
     expect(rows[0].body_text).toContain(`Body beforeBody after ${tag}`);
-  });
-
-  test("a message whose searchable text exceeds the tsvector limit stores successfully, with search still working on what fits", async () => {
-    const uid = 2;
-    // Distinct, umlaut-heavy short tokens so almost nothing dedups in the tsvector and the
-    // byte length runs well ahead of the character count -- a cap calibrated only against
-    // ASCII fixture data would pass this test's word density and still overflow in
-    // production, which is exactly the failure mode being guarded against.
-    const tokenCount = 400_000;
-    const tokens: string[] = new Array(tokenCount);
-    for (let i = 0; i < tokenCount; i++) {
-      tokens[i] = `wört${i}`;
-    }
-    const earlyWord = "findableearlyword";
-    const lateWord = "findablelateword";
-    const bodyText = `${earlyWord} ${tokens.join(" ")} ${lateWord}`;
-
-    const raw = Buffer.from(
-      "From: sender@test.local\r\n" +
-        "To: recipient@test.local\r\n" +
-        "Subject: Oversized search vector test\r\n" +
-        `Date: ${new Date().toUTCString()}\r\n` +
-        `Message-ID: <oversized-${randomUUID()}@test.local>\r\n` +
-        "MIME-Version: 1.0\r\n" +
-        "Content-Type: text/plain; charset=utf-8\r\n" +
-        "Content-Transfer-Encoding: 8bit\r\n" +
-        "\r\n" +
-        `${bodyText}\r\n`,
-      "utf8",
-    );
-
-    const client = fakeImapClient(new Map([[uid, raw]]));
-    const stored = await fetchAndStoreMessages(client, db, accountId, folderId, [uid]);
-    expect(stored).toBe(1);
-
-    const rows = await pgSql`
-      SELECT body_text FROM messages
-      WHERE folder_id = ${folderId} AND imap_uid = ${String(uid)}
-    `;
-    expect(rows).toHaveLength(1);
-    // The stored body is the full, untruncated text -- only the generated column's input is
-    // bounded, never what's actually persisted.
-    expect(rows[0].body_text).toContain(earlyWord);
-    expect(rows[0].body_text).toContain(lateWord);
-
-    const early = await pgSql`
-      SELECT 1 FROM messages
-      WHERE folder_id = ${folderId} AND search_vector @@ to_tsquery('simple', ${earlyWord})
-    `;
-    expect(early).toHaveLength(1);
-
-    const late = await pgSql`
-      SELECT 1 FROM messages
-      WHERE folder_id = ${folderId} AND search_vector @@ to_tsquery('simple', ${lateWord})
-    `;
-    expect(late).toHaveLength(0);
   });
 });

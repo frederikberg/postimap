@@ -529,6 +529,25 @@
         }
       }
     },
+    "folder_replays": {
+      "holds": "While a folder the mail server renumbered is copied again: which messages it held before, by fingerprint.",
+      "consumer_delete": false,
+      "columns": {
+        "folder_id": {
+          "form": "readable",
+          "reason": "Which folder is being copied again.",
+          "consumer": []
+        },
+        "msg_key": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.msg_key",
+          "of": "the message",
+          "reason": "Shows only which messages the folder held, so that mail copied once more is told from new mail. Cleared when the copy is complete.",
+          "consumer": []
+        }
+      }
+    },
     "attachments": {
       "holds": "One attachment of a message.",
       "consumer_delete": false,
