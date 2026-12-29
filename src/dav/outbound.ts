@@ -14,7 +14,7 @@ import {
 } from "../keys/account-seal.js";
 import { type Failure, failureOf } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
-import { computeDelay } from "../util/retry.js";
+import { computeDelay, inAMoment } from "../util/retry.js";
 import type { DiscoveredHomes } from "./account-sync.js";
 import type { CollectionKind, DavClient } from "./client.js";
 import { parseObject, suggestFilename } from "./codec.js";
@@ -187,11 +187,12 @@ export class DavOutboundProcessor {
     }
   }
 
-  private async releaseClaims(ids: string[]): Promise<void> {
+  /** `later`: the entry needs a key that is not here yet although others are. */
+  private async releaseClaims(ids: string[], later = false): Promise<void> {
     if (ids.length === 0) return;
     await this.db
       .updateTable("dav_sync_queue")
-      .set({ status: "pending" })
+      .set({ status: "pending", ...(later ? { next_retry_at: inAMoment() } : {}) })
       .where("id", "in", ids)
       .where("status", "=", "processing")
       .execute();
@@ -282,7 +283,7 @@ export class DavOutboundProcessor {
       // Keys that went away under an entry are no failure: it goes back with no attempt
       // spent. Doing it again is safe, since each operation recognises its own result.
       if (stoppedByLock(err, seal, epoch)) {
-        await this.releaseClaims([entry.id]);
+        await this.releaseClaims([entry.id], seal.available);
         return;
       }
       log.error({ err, entryId: entry.id, action: entry.action }, "DAV outbound operation failed");

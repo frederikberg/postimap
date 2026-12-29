@@ -77,7 +77,8 @@ export function guardReservations(pg: postgres.Sql, acquireTimeoutMs: number): p
       let gaveUp = false;
       const timer = setTimeout(() => {
         gaveUp = true;
-        reject(new Error(`No database connection became free within ${acquireTimeoutMs} ms`));
+        const message = `No database connection became free within ${acquireTimeoutMs} ms`;
+        reject(Object.assign(new Error(message), { code: "NO_FREE_CONNECTION" }));
       }, acquireTimeoutMs);
       pg.reserve().then(
         (reserved) => {

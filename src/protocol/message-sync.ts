@@ -10,6 +10,7 @@ import { sanitizeNulBytesDeep } from "../util/sanitize.js";
 import { formatUidSet } from "../util/uid-set.js";
 import { markColumns, sealKeywords } from "./flags.js";
 import { type ParsedAttachment, parseMessage } from "./mime-parser.js";
+import { settleMovedUids } from "./moved-uid.js";
 import { resolveThreadId } from "./threading.js";
 
 const log = createLogger("message-sync");
@@ -124,8 +125,7 @@ export async function fetchAndStoreMessages(
           });
           storedCount++;
         } catch (err) {
-          // Skipping the rest and recording the folder as caught up would lose this mail.
-          if (err instanceof LockedError) throw err;
+          skipOnlyThisMessage(err);
           log.error({ err, uid: msg.uid, folderId }, "Failed to store message");
         }
       }
@@ -148,8 +148,7 @@ export async function fetchAndStoreMessages(
           });
           storedCount++;
         } catch (err) {
-          // Skipping the rest and recording the folder as caught up would lose this mail.
-          if (err instanceof LockedError) throw err;
+          skipOnlyThisMessage(err);
           log.error({ err, uid: msg.uid, folderId }, "Failed to store message");
         }
       }
@@ -158,6 +157,19 @@ export async function fetchAndStoreMessages(
 
   log.info({ folderId, storedCount, totalUids: uids.length }, "Message fetch complete");
   return storedCount;
+}
+
+/**
+ * A message the database refuses for what is in it is skipped, or it would hold up all mail
+ * behind it. Any other failure (no keys, no database) would hit every message alike: going on
+ * and recording the folder as caught up would leave a hole nothing looks for again.
+ */
+function skipOnlyThisMessage(err: unknown): void {
+  if (err instanceof LockedError) throw err;
+  const { code } = err as { code?: unknown };
+  // Data exceptions, constraint violations and program limits; errors of our own have no code
+  // or one of Node's.
+  if (typeof code === "string" && !/^(22|23|54)...$|^ERR_/.test(code)) throw err;
 }
 
 /** The first words a list shows under the subject. */
@@ -316,6 +328,8 @@ async function storeMessage(
     return;
   }
 
+  if (!existing && (await adoptMoved(db, folderId, msgKey, msg.uid))) return;
+
   const columns = {
     ...sealContent(seal, msg, content, options.truncated),
     msg_key: msgKey,
@@ -361,6 +375,32 @@ async function storeMessage(
     },
     { backfill: options.backfill, replay },
   );
+}
+
+/**
+ * A consumer's move puts the row into its new folder at once, without a UID until the server
+ * has made it. When the server has and its answer was lost, the message is met here first: it
+ * is that row's, not new mail.
+ */
+async function adoptMoved(
+  db: Kysely<Database>,
+  folderId: string,
+  msgKey: Buffer,
+  uid: number,
+): Promise<boolean> {
+  const waiting = await db
+    .selectFrom("messages")
+    .select("id")
+    .where("folder_id", "=", folderId)
+    .where("msg_key", "=", msgKey)
+    .where("imap_uid", "is", null)
+    .where("expunged_at", "is", null)
+    .orderBy("created_at")
+    .limit(1)
+    .executeTakeFirst();
+  if (!waiting) return false;
+  await settleMovedUids(db, [{ messageId: waiting.id, uid }]);
+  return true;
 }
 
 /** Whether the folder held this message before the server renumbered it. */
@@ -467,24 +507,36 @@ export async function expungeMessages(
  * One transaction removes the rows, remembers which messages they were, and records the new
  * numbering. Whatever interrupts the copy that follows, the next one still knows which of
  * the folder's mail is old and which arrived in the meantime.
+ *
+ * A row without a UID is on its way in from another folder and was never numbered here.
  */
 export async function resetFolderMessages(
   db: Kysely<Database>,
   folderId: string,
   uidValidity: bigint,
+  highestModseq: bigint | null,
 ): Promise<void> {
   await withSyncWriter(
     db,
     async (trx) => {
       await sql`
         INSERT INTO folder_replays (folder_id, msg_key)
-        SELECT DISTINCT folder_id, msg_key FROM messages WHERE folder_id = ${folderId}
+        SELECT DISTINCT folder_id, msg_key FROM messages
+        WHERE folder_id = ${folderId} AND imap_uid IS NOT NULL
         ON CONFLICT DO NOTHING
       `.execute(trx);
-      await trx.deleteFrom("messages").where("folder_id", "=", folderId).execute();
+      await trx
+        .deleteFrom("messages")
+        .where("folder_id", "=", folderId)
+        .where("imap_uid", "is not", null)
+        .execute();
       await trx
         .updateTable("folders")
-        .set({ uidvalidity: String(uidValidity), uidnext: null, highestmodseq: null })
+        .set({
+          uidvalidity: String(uidValidity),
+          uidnext: null,
+          highestmodseq: highestModseq === null ? null : String(highestModseq),
+        })
         .where("id", "=", folderId)
         .execute();
     },

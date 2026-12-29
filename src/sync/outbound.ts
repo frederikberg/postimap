@@ -15,7 +15,7 @@ import { moveMessages } from "../protocol/move-handler.js";
 import { settleMovedUids } from "../protocol/moved-uid.js";
 import { type Failure, failureOf } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
-import { computeDelay } from "../util/retry.js";
+import { computeDelay, inAMoment } from "../util/retry.js";
 import { BatchRun, BatchWatchdog, type OverdueAccount } from "./batch-watchdog.js";
 import { type ResolvedTarget, resolveTarget } from "./queue-resolution.js";
 
@@ -36,6 +36,12 @@ const UNKNOWN_FOLDER: Failure = {
   errorClass: "not_found",
 };
 const REFUSED: Failure = { text: "IMAP operation returned false", errorClass: "server_refused" };
+
+/**
+ * The server renumbered the folder since its rows were mirrored, so the UID an entry names may
+ * be another message's now. The inbound sync finds the same thing out and settles the entry.
+ */
+class RenumberedError extends Error {}
 
 /** Represents a sync_queue row with joined message data */
 interface QueueEntry {
@@ -82,6 +88,11 @@ function compareQueueOrder(a: QueueEntry, b: QueueEntry): number {
   const aId = BigInt(a.id);
   const bId = BigInt(b.id);
   return aId < bId ? -1 : aId > bId ? 1 : 0;
+}
+
+/** Whether the row of a move that took its UID away has one again: that of the destination. */
+function hasLanded(entry: QueueEntry): boolean {
+  return (entry.payload as MovePayload).old_imap_uid != null && entry.imap_uid !== null;
 }
 
 /** What a flag entry sets: a standard flag by its name, a keyword by its hash. */
@@ -395,11 +406,14 @@ export class OutboundProcessor {
     }
   }
 
-  /** Put claimed entries nobody has started back in the queue. */
-  private async releaseClaims(ids: string[]): Promise<void> {
+  /**
+   * Put claimed entries back in the queue. `later` is for an entry that needs a key which is
+   * not here yet although others are: asked again at once, it would turn in circles.
+   */
+  private async releaseClaims(ids: string[], later = false): Promise<void> {
     await this.db
       .updateTable("sync_queue")
-      .set({ status: "pending" })
+      .set({ status: "pending", ...(later ? { next_retry_at: inAMoment() } : {}) })
       .where("id", "in", ids)
       .where("status", "=", "processing")
       .execute();
@@ -571,8 +585,11 @@ export class OutboundProcessor {
     entries: QueueEntry[],
     err: unknown,
   ): Promise<void> {
-    if (stoppedByLock(err, seal, epoch)) {
-      await this.releaseClaims(entries.map((entry) => entry.id));
+    if (err instanceof RenumberedError || stoppedByLock(err, seal, epoch)) {
+      await this.releaseClaims(
+        entries.map((entry) => entry.id),
+        seal.available,
+      );
       return;
     }
     const { account_id: accountId, action } = entries[0];
@@ -734,7 +751,17 @@ export class OutboundProcessor {
     const seal = this.seal(accountId);
     const epoch = seal.epoch;
     const { sourceFolderId, targetFolderId } = group[0].target;
-    const uids = group.map((g) => g.target.sourceUid);
+    // Copied by an earlier run that did not get to removing the originals.
+    const half = capabilities.move ? [] : group.filter(({ entry }) => hasLanded(entry));
+    const uids = group.filter((g) => !half.includes(g)).map((g) => g.target.sourceUid);
+    const settle = (uidMap: Map<number, number>) =>
+      settleMovedUids(
+        this.db,
+        group.flatMap(({ entry, target }) => {
+          const uid = uidMap.get(target.sourceUid);
+          return uid != null && entry.message_id ? [{ messageId: entry.message_id, uid }] : [];
+        }),
+      );
 
     // Everything inside the try: a connection or the keys gone mid-batch settle the group
     // rather than escaping and leaving every entry in it claimed until restart.
@@ -746,10 +773,25 @@ export class OutboundProcessor {
         return;
       }
       const client = this.getImapClient(accountId);
-      let result: Awaited<ReturnType<typeof moveMessages>>;
-      const lock = await client.getMailboxLock(sourceFolderName);
+      let result: Awaited<ReturnType<typeof moveMessages>> = { success: true, uidMap: new Map() };
+      const lock = await this.lockNumbered(
+        client,
+        sourceFolderId,
+        sourceFolderName,
+        group.map((g) => g.entry),
+      );
       try {
-        result = await moveMessages(client.client, uids, toFolderName, capabilities);
+        if (half.length > 0) {
+          await deleteMessages(
+            client.client,
+            half.map((g) => g.target.sourceUid),
+          );
+        }
+        if (uids.length > 0) {
+          result = await moveMessages(client.client, uids, toFolderName, capabilities, (uidMap) =>
+            settle(uidMap).then(() => {}),
+          );
+        }
       } finally {
         lock.release();
       }
@@ -765,28 +807,18 @@ export class OutboundProcessor {
       // vanished one -- MOVE over a UID that matches nothing, which is not an IMAP error,
       // just an omission from uidMap -- is resolved on its own rather than the whole group
       // being marked failed for it.
-      const landed: { entry: QueueEntry; newUid: number }[] = [];
+      const landed = half.map((g) => g.entry);
       const vanished: QueueEntry[] = [];
-      for (const { entry, target } of group) {
-        const newUid = result.uidMap.get(target.sourceUid);
-        if (newUid != null && entry.message_id) {
-          landed.push({ entry, newUid });
-        } else {
-          vanished.push(entry);
-        }
+      for (const resolved of group) {
+        if (half.includes(resolved)) continue;
+        const { entry, target } = resolved;
+        (result.uidMap.has(target.sourceUid) && entry.message_id ? landed : vanished).push(entry);
       }
 
       if (landed.length > 0) {
-        await settleMovedUids(
-          this.db,
-          landed.map(({ entry, newUid }) => ({
-            messageId: entry.message_id as string,
-            uid: newUid,
-          })),
-        );
-        const landedEntries = landed.map((l) => l.entry);
-        await this.markCompletedBatch(landedEntries);
-        await this.logAuditBatch(accountId, landedEntries);
+        await settle(result.uidMap);
+        await this.markCompletedBatch(landed);
+        await this.logAuditBatch(accountId, landed);
       }
 
       for (const entry of vanished) {
@@ -854,7 +886,12 @@ export class OutboundProcessor {
       }
       const client = this.getImapClient(accountId);
       let result: Awaited<ReturnType<typeof syncFlagsToImap>>;
-      const lock = await client.getMailboxLock(folderImapName);
+      const lock = await this.lockNumbered(
+        client,
+        group[0].target.sourceFolderId,
+        folderImapName,
+        group.map((g) => g.entry),
+      );
       try {
         result = await syncFlagsToImap(client.client, uids, action, flag);
       } finally {
@@ -904,7 +941,12 @@ export class OutboundProcessor {
         return;
       }
       const client = this.getImapClient(accountId);
-      const lock = await client.getMailboxLock(folderImapName);
+      const lock = await this.lockNumbered(
+        client,
+        group[0].target.sourceFolderId,
+        folderImapName,
+        group.map((g) => g.entry),
+      );
       try {
         await deleteMessages(client.client, uids);
       } finally {
@@ -1007,13 +1049,21 @@ export class OutboundProcessor {
    *
    * The message was not in the source folder. Either an earlier attempt already moved it
    * -- the crash-between-move-and-write-back case -- or it is gone entirely. Searching the
-   * destination for its Message-ID separates the two, and only the first is a success.
+   * destination for its Message-ID separates the two, and only the first is a success. The
+   * inbound sync may have met the message there already and given the row its UID.
    */
   private async reconcileVanishedMove(
     accountId: string,
     entry: QueueEntry,
     toFolderName: string,
   ): Promise<void> {
+    const row =
+      entry.message_id && (await this.getMessageUids([entry.message_id])).get(entry.message_id);
+    if (row && hasLanded({ ...entry, imap_uid: row.imap_uid })) {
+      await this.markCompleted(entry);
+      await this.logAudit(accountId, entry);
+      return;
+    }
     const headerId = entry.message_id
       ? ((await this.getMessageIdentity(accountId, entry.message_id))?.message_id ?? null)
       : null;
@@ -1163,7 +1213,7 @@ export class OutboundProcessor {
         }),
       };
     } catch (err) {
-      if (err instanceof LockedError) return this.releaseClaims([entry.id]);
+      if (err instanceof LockedError) return this.releaseClaims([entry.id], seal.available);
       throw err;
     }
 
@@ -1253,7 +1303,7 @@ export class OutboundProcessor {
         if (!folderImapName) return false;
 
         const client = this.getImapClient(entry.account_id);
-        const lock = await client.getMailboxLock(folderImapName);
+        const lock = await this.lockNumbered(client, target.sourceFolderId, folderImapName, []);
         let stillThere = false;
         try {
           const found = await client.client.fetchOne(
@@ -1297,7 +1347,7 @@ export class OutboundProcessor {
         if (!folderImapName) return false;
 
         const client = this.getImapClient(entry.account_id);
-        const lock = await client.getMailboxLock(folderImapName);
+        const lock = await this.lockNumbered(client, target.sourceFolderId, folderImapName, []);
         let flags: Set<string> | null = null;
         try {
           const message = await client.client.fetchOne(
@@ -1344,6 +1394,49 @@ export class OutboundProcessor {
       row.envelope,
     );
     return { message_id: seal.openText("message.message_id", row.message_id), subject, to };
+  }
+
+  /**
+   * Open a folder to act on the UIDs `entries` name in it.
+   *
+   * The inbound sync settles a renumbering with the same folder open, so from here on it has
+   * either not noticed, and the numberings differ, or it has given these entries up already.
+   * @throws RenumberedError in both cases
+   */
+  private async lockNumbered(
+    client: ImapClient,
+    folderId: string,
+    name: string,
+    entries: QueueEntry[],
+  ) {
+    const lock = await client.getMailboxLock(name);
+    try {
+      const folder = await this.db
+        .selectFrom("folders")
+        .select("uidvalidity")
+        .where("id", "=", folderId)
+        .executeTakeFirst();
+      const mailbox = client.client.mailbox;
+      if (folder?.uidvalidity && mailbox && String(mailbox.uidValidity) !== folder.uidvalidity) {
+        throw new RenumberedError();
+      }
+      if (entries.length === 0) return lock;
+      const claimed = await this.db
+        .selectFrom("sync_queue")
+        .select("id")
+        .where(
+          "id",
+          "in",
+          entries.map((entry) => entry.id),
+        )
+        .where("status", "=", "processing")
+        .execute();
+      if (claimed.length < entries.length) throw new RenumberedError();
+      return lock;
+    } catch (err) {
+      lock.release();
+      throw err;
+    }
   }
 
   /** Look up imap_name from folder UUID */
