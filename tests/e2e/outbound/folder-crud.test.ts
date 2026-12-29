@@ -10,7 +10,7 @@ import {
   teardownE2EContext,
   testCapabilities,
 } from "../../setup/e2e-helpers.js";
-import { nameHash, sealRow } from "../../setup/sealed-fixtures.js";
+import { nameHash, openRows, sealRow } from "../../setup/sealed-fixtures.js";
 import { sealOf } from "../../setup/test-keys.js";
 
 let ctx: E2EContext;
@@ -177,7 +177,9 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
     const folderId = await insertFolderAsApp(name);
 
     await ctx.pgSql`
-      UPDATE sync_queue SET status = 'dead', error = 'refused'
+      UPDATE sync_queue SET status = 'dead',
+        error = ${sealOf(ctx.accountId).sealText("sync_queue.error", "refused")},
+        error_class = 'server_refused'
       WHERE account_id = ${ctx.accountId} AND folder_id = ${folderId}
         AND action = 'folder_create'
     `;
@@ -199,11 +201,14 @@ describe("E2E: folder create and delete (PG -> IMAP)", () => {
 
     await makeProcessor().drain(ctx.accountId);
 
-    const [entry] = await ctx.pgSql<{ status: string; error: string }[]>`
-      SELECT status, error FROM sync_queue
+    const [entry] = await openRows(
+      "sync_queue",
+      ctx.pgSql`
+      SELECT account_id, status, error FROM sync_queue
       WHERE account_id = ${ctx.accountId} AND action = 'folder_delete'
         AND folder_id = ${inbox.id}
-    `;
+    `,
+    );
     expect(entry.status).toBe("dead");
     expect(entry.error).toMatch(/INBOX/i);
     expect(await serverHasFolder("INBOX")).toBe(true);
