@@ -1419,11 +1419,14 @@ function quoted(columns: string[]): string {
 }
 
 const ROLE = [
-  // CREATE ROLE has no IF NOT EXISTS, and two migrations at once would race on a check.
+  // An install that made the role beforehand needs no CREATEROLE for this service. Two
+  // migrations at once can both pass the check.
   `
     DO $$
     BEGIN
-      CREATE ROLE postimap_app NOLOGIN;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postimap_app') THEN
+        CREATE ROLE postimap_app NOLOGIN;
+      END IF;
     EXCEPTION WHEN duplicate_object THEN
       NULL;
     END

@@ -58,10 +58,6 @@ export const env = {
   // against this single static password — there is no per-account provisioning API, so
   // account "creation" is just picking a unique email address and connecting with it.
   MAIL_PASSWORD: "postimap-test-password",
-
-  // AES-256-GCM key for credential encryption tests: 64 hex characters (32 bytes),
-  // the format validateEncryptionKey() requires.
-  ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 } as const;
 
 /** TLS options for test IMAP connections (self-signed certs) */
