@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ENCRYPTION_KEY`, and the chart's `secret.encryptionKey` and `existingSecretKeys.encryptionKey`: account passwords are encrypted with the account's key
 
 ### Fixed
+- A mark set by the consumer (read, starred, a keyword) could vanish from the database for a few seconds when a sync cycle was already holding the server's older answer about the message. A consumer that copied the row in that moment, to archive it, kept the copy without the mark
+- A message's first words in `envelope` begin with what somebody wrote: separators, the header block of a forwarded message and "view in your browser" lines are left out
+- The kind of a file and the colour and components of a calendar are stored in their own form only, so no text a sender or a server wrote stays readable there
 - After a dump was loaded into another database server, no journal reader would have moved on: the numbers in it belong to the old server. PostIMAP begins such a journal afresh when it starts
 
 ## [1.13.7] - 2026-12-26

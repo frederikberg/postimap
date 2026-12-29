@@ -163,6 +163,16 @@ function headersToRecord(
   return result;
 }
 
+/**
+ * A media type without parameters, in the form `attachments.content_type` takes. The sender
+ * writes this header, so whatever has another form is the type of a file nothing is known of.
+ */
+export function mediaType(stated: string | undefined): string {
+  const type = (stated ?? "").split(";")[0].trim().toLowerCase();
+  const form = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+  return type.length <= 255 && form.test(type) ? type : "application/octet-stream";
+}
+
 /** Normalize references to a string array */
 function normalizeReferences(refs: string[] | string | undefined): string[] | null {
   if (!refs) return null;
@@ -193,7 +203,7 @@ export async function parseMessage(rawSource: Buffer): Promise<ParsedMessage> {
     receivedAt: parsed.date ?? null,
     attachments: parsed.attachments.map((att) => ({
       filename: att.filename ?? null,
-      contentType: att.contentType,
+      contentType: mediaType(att.contentType),
       contentId: att.contentId ?? null,
       isInline: att.related === true || (att.contentDisposition === "inline" && !!att.contentId),
       size: att.size,
