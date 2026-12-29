@@ -35,6 +35,8 @@ kind: Cluster
 metadata:
   name: postimap-db
 spec:
+  # Without it the operator chooses, and may choose another major version.
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
   instances: 3
   storage:
     size: 10Gi
