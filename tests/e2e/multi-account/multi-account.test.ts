@@ -4,6 +4,7 @@ import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { Database } from "../../../src/db/schema.js";
 import { ImapClient } from "../../../src/imap/pool.js";
+import { KeyVault } from "../../../src/keys/vault.js";
 import { InboundSync } from "../../../src/sync/inbound.js";
 import { Orchestrator } from "../../../src/sync/orchestrator.js";
 import {
@@ -21,7 +22,7 @@ import {
 } from "../../setup/e2e-helpers.js";
 import { MailServerAdmin } from "../../setup/mailserver-admin.js";
 import { insertAccount, openRows, sealRow } from "../../setup/sealed-fixtures.js";
-import { openVault, sealOf } from "../../setup/test-keys.js";
+import { sealOf, testKeys } from "../../setup/test-keys.js";
 
 const admin = new MailServerAdmin();
 
@@ -97,13 +98,9 @@ describe("E2E: multi-account", () => {
     createdEmails.push(existingEmail, newEmail);
     const existingAccountId = await addAccount(existingEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(
-      db,
-      orchestratorConfig,
-      getDatabaseUrl(schema),
-      await openVault(db),
-      vault,
-    );
+    const vault = new KeyVault(db, testKeys);
+    await vault.start(getDatabaseUrl(schema), 200);
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     try {
       await orchestrator.start();
 
@@ -132,6 +129,7 @@ describe("E2E: multi-account", () => {
       expect(statusAfter.accounts.find((a) => a.accountId === newAccountId)).toBeDefined();
     } finally {
       await Promise.race([orchestrator.stop(), new Promise<void>((r) => setTimeout(r, 15_000))]);
+      await vault.stop();
     }
   }, 60_000);
 
@@ -140,13 +138,9 @@ describe("E2E: multi-account", () => {
     createdEmails.push(testEmail);
     const accountId = await addAccount(testEmail, env.MAIL_PASSWORD, "created");
 
-    const orchestrator = new Orchestrator(
-      db,
-      orchestratorConfig,
-      getDatabaseUrl(schema),
-      await openVault(db),
-      vault,
-    );
+    const vault = new KeyVault(db, testKeys);
+    await vault.start(getDatabaseUrl(schema), 200);
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     try {
       await orchestrator.start();
 
@@ -172,6 +166,7 @@ describe("E2E: multi-account", () => {
       ).toBeUndefined();
     } finally {
       await Promise.race([orchestrator.stop(), new Promise<void>((r) => setTimeout(r, 15_000))]);
+      await vault.stop();
     }
   }, 60_000);
 
@@ -180,13 +175,9 @@ describe("E2E: multi-account", () => {
     createdEmails.push(email);
     const accountId = await addAccount(email, env.MAIL_PASSWORD);
 
-    const orchestrator = new Orchestrator(
-      db,
-      orchestratorConfig,
-      getDatabaseUrl(schema),
-      await openVault(db),
-      vault,
-    );
+    const vault = new KeyVault(db, testKeys);
+    await vault.start(getDatabaseUrl(schema), 200);
+    const orchestrator = new Orchestrator(db, orchestratorConfig, getDatabaseUrl(schema), vault);
     const connectionWith = (password: string) =>
       sealOf(accountId).sealJson("account.connection", {
         imap: { host: env.IMAP_HOST, port: env.IMAP_PORT, user: email, password },
@@ -213,6 +204,7 @@ describe("E2E: multi-account", () => {
       await waitFor(() => stateOf() === "active", { timeout: 15_000, interval: 250 });
     } finally {
       await Promise.race([orchestrator.stop(), new Promise<void>((r) => setTimeout(r, 15_000))]);
+      await vault.stop();
     }
   }, 90_000);
 
