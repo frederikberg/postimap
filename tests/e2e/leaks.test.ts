@@ -176,7 +176,7 @@ async function mailAccounts(): Promise<void> {
     UPDATE messages SET is_flagged = true, keywords = ${seal.sealList("message.keywords", [m.OwnKeyword])},
            keywords_hashes = ${seal.keywordHashes([m.OwnKeyword])}::bytea[]
     WHERE id = ${message[0].id}`;
-  for (const name of [`Box ${m.NewFolder}`, `${m.RefusedFolder}${"/x".repeat(200)}`]) {
+  for (const name of [`Box ${m.NewFolder}`, `${m.RefusedFolder}//x`]) {
     await sql`INSERT INTO folders (account_id, imap_name, imap_name_hash)
               VALUES (${accountId}, ${seal.sealText("folder.imap_name", name)}, ${nameHash(accountId, name)})`;
   }
@@ -364,9 +364,8 @@ describe("E2E: nothing a person would recognise lies outside a sealed value", ()
     expect(await kinds("dav_notifications")).toEqual(
       expect.arrayContaining(["put conflict", "put server_refused"]),
     );
-    const classes =
-      await sql`SELECT state_error_class FROM accounts UNION SELECT state_error_class FROM dav_accounts`;
-    expect(classes.map((row) => row.state_error_class)).toEqual(
+    const classes = await sql`SELECT last_error_class AS class FROM sync_state`;
+    expect(classes.map((row) => row.class)).toEqual(
       expect.arrayContaining(["sign_in_refused", "host_unreachable"]),
     );
   });
