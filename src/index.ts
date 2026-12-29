@@ -9,6 +9,7 @@ import {
 } from "./config.js";
 import { DavOrchestrator } from "./dav/orchestrator.js";
 import { createDatabase } from "./db/connection.js";
+import { restartForeignJournal } from "./db/journal-origin.js";
 import { migrateUp } from "./db/migrate.js";
 import { createHealthServer } from "./health.js";
 import { KeeperClient } from "./keys/keeper-client.js";
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
 
   // Run migrations
   await migrateUp(databaseUrl, ssl);
+  await restartForeignJournal(db);
 
   // Publish the running service version through the contract-version handshake table
   await db

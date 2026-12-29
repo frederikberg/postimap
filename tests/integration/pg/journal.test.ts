@@ -1,5 +1,8 @@
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { createDatabase } from "../../../src/db/connection.js";
+import { restartForeignJournal } from "../../../src/db/journal-origin.js";
+import { getDatabaseUrl } from "../../setup/env.js";
 import {
   connectPg,
   createTestSchema,
@@ -130,6 +133,37 @@ describe("journal", () => {
     const [floor] =
       await pgSql`SELECT xid, seq FROM journal_floors WHERE account_id = ${mail.accountId}`;
     expect(await state(floor.xid, floor.seq, 1)).toBe("current");
+  });
+
+  test("a journal loaded from another server's dump starts afresh and readers go on", async () => {
+    const db = createDatabase(getDatabaseUrl(schema));
+    try {
+      const id = await seedMessage(pgSql, mail, 1);
+      expect(await restartForeignJournal(db), "this server's own lines stay").toBe(false);
+      expect((await linesAfter(0, 0)).length).toBeGreaterThan(0);
+
+      // The other server had given out far more numbers, and purged lines under them.
+      await pgSql`UPDATE journal SET xid = xid + 5000000000`;
+      await pgSql`INSERT INTO journal_floors (account_id, xid, seq) VALUES (${mail.accountId}, 4000000000, 7)`;
+      const state = async (xid: string | number, seq: string | number, tag: number | null) =>
+        (
+          await pgSql`SELECT journal_cursor_state(${mail.accountId}, ${xid}, ${seq}, ${tag}) AS state`
+        )[0].state;
+      const [{ xid, seq }] = await pgSql`SELECT * FROM journal_now()`;
+      expect(await state(xid, seq, null), "a reader could never go on").toBe("gap");
+
+      expect(await restartForeignJournal(db)).toBe(true);
+
+      expect(await state(5000000100, 3, 42), "a position of the other server").toBe("stale");
+      expect(await state(12, 3, 42), "an early one of the other server").toBe("gap");
+      const [now] = await pgSql`SELECT * FROM journal_now()`;
+      expect(await state(now.xid, now.seq, null)).toBe("current");
+      await pgSql`UPDATE messages SET is_seen = true WHERE id = ${id}`;
+      expect((await linesAfter(now.xid, now.seq)).map((line) => line.row_id)).toEqual([id]);
+      expect(await restartForeignJournal(db), "once").toBe(false);
+    } finally {
+      await db.destroy();
+    }
   });
 
   test("deleting an account leaves one line and none of the rows under it", async () => {
