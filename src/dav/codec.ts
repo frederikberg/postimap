@@ -220,3 +220,30 @@ export function suggestFilename(uid: string | null, kind: "calendar" | "addressb
   const base = uid ? uid.replace(/[^A-Za-z0-9._-]/g, "_") : crypto.randomUUID();
   return `${base}.${ext}`;
 }
+
+type JCal = [name: string, properties: unknown[][], components: JCal[]];
+
+/** One order for what has none, and without what a server adds or signs as its own. */
+function canonical([name, properties, components]: JCal): string {
+  const sorted = (items: string[]) => items.sort().join("\n");
+  const own = properties
+    .filter(([property]) => property !== "prodid")
+    .map(([property, parameters, ...value]) =>
+      JSON.stringify([property, Object.entries(parameters as object).sort(), ...value]),
+    );
+  const inner = components.filter(([kind]) => kind !== "vtimezone").map(canonical);
+  return `${name}(${sorted(own)})(${sorted(inner)})`;
+}
+
+/**
+ * Whether two bodies are the same calendar entry or contact. Servers write what they are given
+ * anew (Radicale sorts the properties and adds the time zone), so the text cannot say.
+ */
+export function sameResource(a: string, b: string): boolean {
+  try {
+    return canonical(ICAL.parse(a) as JCal) === canonical(ICAL.parse(b) as JCal);
+  } catch {
+    const lines = (body: string) => body.replace(/\r\n/g, "\n").trim();
+    return lines(a) === lines(b);
+  }
+}

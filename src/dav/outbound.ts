@@ -1,4 +1,4 @@
-import type { Kysely } from "kysely";
+import type { Kysely, Updateable } from "kysely";
 import { sql } from "kysely";
 import type { Subscriber } from "pg-listen";
 import { createPgListener } from "../db/listener.js";
@@ -17,7 +17,7 @@ import { createLogger } from "../util/logger.js";
 import { computeDelay, inAMoment } from "../util/retry.js";
 import type { DiscoveredHomes } from "./account-sync.js";
 import type { CollectionKind, DavClient } from "./client.js";
-import { parseObject, suggestFilename } from "./codec.js";
+import { parseObject, sameResource, suggestFilename } from "./codec.js";
 import { contentColumns, hrefColumns, parsedColumns } from "./collection-sync.js";
 
 const log = createLogger("dav-outbound");
@@ -59,12 +59,6 @@ function refused(what: string, status: number): Failure {
     text: `${what} returned HTTP ${status}`,
     errorClass: classes[status] ?? "server_refused",
   };
-}
-
-/** Whether two bodies are the same resource, however the server folds its line ends. */
-function sameBody(a: string, b: string): boolean {
-  const lines = (body: string) => body.replace(/\r\n/g, "\n").trim();
-  return lines(a) === lines(b);
 }
 
 function joinHref(collectionHref: string, name: string): string {
@@ -215,13 +209,18 @@ export class DavOutboundProcessor {
     }
   }
 
+  /**
+   * One batch at a time per account, so an entry marked as being worked on here was left by
+   * one whose outcome could not be written down, the database having gone away. It is taken
+   * up again: each operation recognises what an earlier attempt has already done.
+   */
   private async processBatch(accountId: string): Promise<number> {
     const claimed = await this.db.transaction().execute(async (trx) => {
       const rows = await sql<QueueEntry>`
         SELECT id, account_id, collection_id, object_id, action, payload, status, attempts, max_attempts
         FROM dav_sync_queue
         WHERE account_id = ${accountId}
-          AND status IN ('pending', 'failed')
+          AND status IN ('pending', 'failed', 'processing')
           AND next_retry_at <= now()
         ORDER BY created_at, id
         FOR UPDATE SKIP LOCKED
@@ -343,8 +342,8 @@ export class DavOutboundProcessor {
           .set({ etag, ...landed })
           .where("id", "=", object.id)
           .execute();
+        await this.markCompleted(entry, trx);
       });
-      await this.markCompleted(entry);
     };
 
     const result = await client.put(targetUrl, data, contentTypeFor(kind), {
@@ -356,7 +355,7 @@ export class DavOutboundProcessor {
       // An earlier attempt may have put exactly this there and been cut off before it was
       // recorded. That is success, not a conflict.
       const there = await this.readObject(client, targetUrl, kind);
-      if (there && sameBody(there.data, data)) {
+      if (there && sameResource(there.data, data)) {
         await recordLanded(there.etag);
         return;
       }
@@ -373,9 +372,8 @@ export class DavOutboundProcessor {
         text: "The server had a newer version; your changes were discarded",
         errorClass: "conflict",
       });
-      const reverted = await this.revertToServer(client, seal, object.id, targetUrl, kind);
-      await this.recordNotification(notification, reverted);
-      await this.markCompleted(entry);
+      const copy = await this.serverCopy(client, seal, targetUrl, kind);
+      await this.settleConflict(entry, notification, object.id, copy);
       return;
     }
     if (!result.ok) {
@@ -403,35 +401,45 @@ export class DavOutboundProcessor {
     return { data: fresh.data, etag: fresh.etag ?? (await client.getEtag(href)) };
   }
 
-  /**
-   * Server wins: re-read the server's copy of `href` over the row. Returns whether the row
-   * now reflects the server -- false when the copy could not be read, in which case the
-   * consumer's value is still in the column and the notification says so.
-   */
-  private async revertToServer(
+  /** The columns that put the server's copy of `href` over a row; null when it cannot be read. */
+  private async serverCopy(
     client: DavClient,
     seal: AccountSeal,
-    objectId: string,
     href: string,
     kind: CollectionKind,
-  ): Promise<boolean> {
+  ) {
     try {
       const fresh = await this.readObject(client, href, kind);
-      if (!fresh) return false;
-      const content = contentColumns(seal, fresh.data, kind);
-      await withSyncWriter(this.db, (trx) =>
-        trx
-          .updateTable("dav_objects")
-          .set({ etag: fresh.etag, deleted_at: null, ...content })
-          .where("id", "=", objectId)
-          .execute(),
-      );
-      return true;
+      if (!fresh) return null;
+      return { etag: fresh.etag, deleted_at: null, ...contentColumns(seal, fresh.data, kind) };
     } catch (err) {
       if (err instanceof LockedError) throw err;
-      log.warn({ err, objectId }, "Could not re-read the server's copy after a conflict");
-      return false;
+      log.warn({ err }, "Could not re-read the server's copy after a conflict");
+      return null;
     }
+  }
+
+  /**
+   * Server wins: `columns` go over the row, the consumer is told that its write was discarded,
+   * and the entry is done. One transaction, or a break in between would discard the write
+   * without a word. Without `columns` the consumer's value stays and the notification says so.
+   */
+  private async settleConflict(
+    entry: QueueEntry,
+    notification: ReturnType<DavOutboundProcessor["notification"]>,
+    objectId: string | null,
+    columns: Updateable<Database["dav_objects"]> | null,
+  ): Promise<void> {
+    await withSyncWriter(this.db, async (trx) => {
+      if (columns && objectId) {
+        await trx.updateTable("dav_objects").set(columns).where("id", "=", objectId).execute();
+      }
+      await trx
+        .insertInto("dav_notifications")
+        .values({ ...notification, reverted_at: columns ? new Date() : null })
+        .execute();
+      await this.markCompleted(entry, trx);
+    });
   }
 
   private async processMove(
@@ -476,20 +484,27 @@ export class DavOutboundProcessor {
     const moveResult = await client.move(oldHref, destUrl);
     if (moveResult.status === 405 || moveResult.status === 501) {
       // Fallback for a server without MOVE: fetch, PUT at the destination, DELETE the source.
-      const [fetched] = await client.multiget(new URL(".", oldHref).toString(), [oldHref], kind);
-      if (!fetched?.data) {
+      // Each step takes what an attempt cut short after it has left behind for its own.
+      const source = await this.readObject(client, oldHref, kind);
+      if (source) {
+        const put = await client.put(destUrl, source.data, contentTypeFor(kind), { create: true });
+        const there = put.status === 412 ? await this.readObject(client, destUrl, kind) : null;
+        if (!put.ok && !(there && sameResource(there.data, source.data))) {
+          await this.markFailed(entry, refused("Fallback PUT at destination", put.status));
+          return;
+        }
+        const removed = await client.delete(oldHref);
+        if (!removed.ok && removed.status !== 404) {
+          await this.markFailed(entry, refused("Fallback DELETE of the source", removed.status));
+          return;
+        }
+      } else if ((await client.getEtag(destUrl)) === null) {
         await this.markFailed(entry, {
           text: "MOVE unsupported and the source object could not be re-read",
           errorClass: "server_refused",
         });
         return;
       }
-      const put = await client.put(destUrl, fetched.data, contentTypeFor(kind), { create: true });
-      if (!put.ok) {
-        await this.markFailed(entry, refused("Fallback PUT at destination", put.status));
-        return;
-      }
-      await client.delete(oldHref).catch(() => undefined);
     } else if (moveResult.status === 404) {
       // The source is gone. Either an earlier move in the same batch already carried the
       // object here (A->B->C captures A as the source twice), or the server removed it --
@@ -500,15 +515,7 @@ export class DavOutboundProcessor {
           text: "The object no longer exists on the server",
           errorClass: "not_found",
         });
-        await withSyncWriter(this.db, (trx) =>
-          trx
-            .updateTable("dav_objects")
-            .set({ deleted_at: new Date() })
-            .where("id", "=", object.id)
-            .execute(),
-        );
-        await this.recordNotification(notification, true);
-        await this.markCompleted(entry);
+        await this.settleConflict(entry, notification, object.id, { deleted_at: new Date() });
         return;
       }
     } else if (!moveResult.ok) {
@@ -524,8 +531,8 @@ export class DavOutboundProcessor {
         .set({ ...destination, etag })
         .where("id", "=", object.id)
         .execute();
+      await this.markCompleted(entry, trx);
     });
-    await this.markCompleted(entry);
   }
 
   private async processDelete(
@@ -553,17 +560,9 @@ export class DavOutboundProcessor {
         .select("kind")
         .where("id", "=", entry.object_id)
         .executeTakeFirst();
-      const reverted = object
-        ? await this.revertToServer(
-            client,
-            seal,
-            entry.object_id,
-            href,
-            object.kind as CollectionKind,
-          )
-        : false;
-      await this.recordNotification(notification, reverted);
-      await this.markCompleted(entry);
+      const copy =
+        object && (await this.serverCopy(client, seal, href, object.kind as CollectionKind));
+      await this.settleConflict(entry, notification, entry.object_id, copy ?? null);
       return;
     }
     if (!result.ok && result.status !== 404) {
@@ -748,8 +747,8 @@ export class DavOutboundProcessor {
     return row ? { href: seal.openText("dav_collection.href", row.href) } : null;
   }
 
-  private async markCompleted(entry: QueueEntry): Promise<void> {
-    await this.db
+  private async markCompleted(entry: QueueEntry, db: Kysely<Database> = this.db): Promise<void> {
+    await db
       .updateTable("dav_sync_queue")
       .set({ status: "completed", processed_at: new Date(), error: null, error_class: null })
       .where("id", "=", entry.id)
@@ -837,18 +836,6 @@ export class DavOutboundProcessor {
         attempts: entry.attempts + 1,
       }),
     };
-  }
-
-  private async recordNotification(
-    notification: ReturnType<DavOutboundProcessor["notification"]>,
-    reverted: boolean,
-  ): Promise<void> {
-    await withSyncWriter(this.db, (trx) =>
-      trx
-        .insertInto("dav_notifications")
-        .values({ ...notification, reverted_at: reverted ? new Date() : null })
-        .execute(),
-    );
   }
 }
 
