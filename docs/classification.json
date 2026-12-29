@@ -1,0 +1,1753 @@
+{
+  "service": "postimap",
+  "contract_version": 2,
+  "forms": {
+    "readable": "Stored as it is. Whoever can read the database can read it; `reason` says why it has to be, in words for the person whose data it is.",
+    "sealed": "Encrypted by a service before it reaches the database, with the key `key` names. `domain` is bound into the encryption and `holds` says what the opened value is.",
+    "hash": "A keyed fingerprint, 16 bytes. Equal content of one account gives equal fingerprints; nothing else can be learned without the key.",
+    "digest": "A keyed fingerprint at full length, 32 bytes, where being the same content decides something that cannot be undone.",
+    "wrapped": "A key, encrypted with its person's key.",
+    "consumer": "What the consumer role may do with the column: select, insert, update. `consumer_delete` on a table says whether it may delete rows."
+  },
+  "unclassified_tables": {
+    "kysely_migration": "Which schema steps have run.",
+    "kysely_migration_lock": "Keeps two schema runs apart."
+  },
+  "tables": {
+    "postimap_info": {
+      "holds": "The version of this schema and of the running service.",
+      "consumer_delete": false,
+      "columns": {
+        "singleton": {
+          "form": "readable",
+          "reason": "Always true; it keeps the table at one row.",
+          "consumer": ["select"]
+        },
+        "contract_version": {
+          "form": "readable",
+          "reason": "Which version of the agreement between the two services this database follows.",
+          "consumer": ["select"]
+        },
+        "service_version": {
+          "form": "readable",
+          "reason": "Which release of the sync service is running.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "key_holders": {
+      "holds": "One row per person whose keys open accounts: which version of their key is the current one.",
+      "consumer_delete": true,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "The person's id, as the mail server application knows it.",
+          "consumer": ["select", "insert"]
+        },
+        "generation": {
+          "form": "readable",
+          "reason": "A counter that goes up whenever the person's key is changed, so that an old key can never come back.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "key_id": {
+          "form": "readable",
+          "reason": "A public name of the person's current key. The key cannot be worked out from it.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "account_keys": {
+      "holds": "The keys of one mail, calendar or contacts account, each locked with its person's key.",
+      "consumer_delete": true,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mail account the key belongs to.",
+          "consumer": ["select", "insert"]
+        },
+        "dav_account_id": {
+          "form": "readable",
+          "reason": "Which calendar and contacts account the key belongs to.",
+          "consumer": ["select", "insert"]
+        },
+        "purpose": {
+          "form": "readable",
+          "reason": "Whether the key encrypts content or makes the fingerprints used for look-ups.",
+          "consumer": ["select", "insert"]
+        },
+        "key_id": {
+          "form": "readable",
+          "reason": "A random name every encrypted value carries, saying which key opens it.",
+          "consumer": ["select", "insert"]
+        },
+        "wrap_id": {
+          "form": "readable",
+          "reason": "The name under which the key was locked; built from ids.",
+          "consumer": ["select", "insert"]
+        },
+        "wrapped": {
+          "form": "wrapped",
+          "reason": "The key itself, encrypted with the person's key. It opens only while that person is unlocked.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "retired_at": {
+          "form": "readable",
+          "reason": "When a newer key took over for new content.",
+          "consumer": ["select", "update"]
+        },
+        "resealed_at": {
+          "form": "readable",
+          "reason": "When the sync service finished moving its content to the newer key.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "accounts": {
+      "holds": "One mailbox.",
+      "consumer_delete": true,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "key_holder_id": {
+          "form": "readable",
+          "reason": "Whose keys open this account.",
+          "consumer": ["select", "insert"]
+        },
+        "name": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "account.name",
+          "holds": "text",
+          "what": "The name the person gave the account, usually the address.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "connection": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "account.connection",
+          "holds": "json",
+          "what": "Mail server host, port, user name and password, for receiving and for sending.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "is_active": {
+          "form": "readable",
+          "reason": "Whether the account is being synced or was paused.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "state": {
+          "form": "readable",
+          "reason": "Whether the account is syncing, waiting for its person to unlock, or failing.",
+          "consumer": ["select"]
+        },
+        "state_error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "account.state_error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "state_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "capabilities": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "account.capabilities",
+          "holds": "json",
+          "what": "What the mail server says it supports.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "folders": {
+      "holds": "One folder of a mailbox.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox the folder belongs to.",
+          "consumer": ["select", "insert"]
+        },
+        "imap_name": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "folder.imap_name",
+          "holds": "text",
+          "what": "The folder's full name on the mail server.",
+          "consumer": ["select", "insert"]
+        },
+        "imap_name_hash": {
+          "form": "hash",
+          "key": "account",
+          "domain": "folder.imap_name",
+          "of": "imap_name",
+          "reason": "Shows only whether two rows of one account hold the same folder name; the value itself cannot be worked out from it.",
+          "consumer": ["select", "insert"]
+        },
+        "display_name": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "folder.display_name",
+          "holds": "text",
+          "what": "A label the person chose for the folder.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "separator": {
+          "form": "readable",
+          "reason": "The character the mail server puts between folder levels, usually a dot or a slash.",
+          "consumer": ["select"]
+        },
+        "mailbox_id": {
+          "form": "readable",
+          "reason": "An id the mail server gives a folder, by which a renamed folder is recognised. Servers make it up; it is not the name.",
+          "consumer": ["select"]
+        },
+        "special_use": {
+          "form": "readable",
+          "reason": "The folder's role: inbox, sent, drafts, trash, junk, archive. Lists and automatic filing ask the database for it.",
+          "consumer": ["select"]
+        },
+        "uidvalidity": {
+          "form": "readable",
+          "reason": "A number of the mail server's that changes when it renumbers the folder.",
+          "consumer": ["select"]
+        },
+        "uidnext": {
+          "form": "readable",
+          "reason": "The number the mail server will give the next message.",
+          "consumer": ["select"]
+        },
+        "highestmodseq": {
+          "form": "readable",
+          "reason": "The mail server's change counter for the folder.",
+          "consumer": ["select"]
+        },
+        "total_count": {
+          "form": "readable",
+          "reason": "How many messages the folder holds.",
+          "consumer": ["select"]
+        },
+        "unread_count": {
+          "form": "readable",
+          "reason": "How many of them are unread.",
+          "consumer": ["select"]
+        },
+        "subscribed": {
+          "form": "readable",
+          "reason": "Whether the folder is shown in mail programs, as the server reports it.",
+          "consumer": ["select"]
+        },
+        "idle_requested": {
+          "form": "readable",
+          "reason": "Whether new mail in this folder should arrive at once.",
+          "consumer": ["select", "update"]
+        },
+        "idle_status": {
+          "form": "readable",
+          "reason": "Whether the server is being watched for that.",
+          "consumer": ["select"]
+        },
+        "initial_sync_done": {
+          "form": "readable",
+          "reason": "Whether the folder's first full copy has finished.",
+          "consumer": ["select"]
+        },
+        "backfill_total": {
+          "form": "readable",
+          "reason": "How many messages the folder held when its first copy started.",
+          "consumer": ["select"]
+        },
+        "last_synced_at": {
+          "form": "readable",
+          "reason": "When the folder was last compared with the server.",
+          "consumer": ["select"]
+        },
+        "sync_error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "folder.sync_error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "sync_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "deleted_at": {
+          "form": "readable",
+          "reason": "When the folder was removed.",
+          "consumer": ["select", "update"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "messages": {
+      "holds": "One message of a mailbox.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox the message is in.",
+          "consumer": ["select"]
+        },
+        "folder_id": {
+          "form": "readable",
+          "reason": "Which folder the message is in. Every list of mail asks the database for it.",
+          "consumer": ["select", "update"]
+        },
+        "imap_uid": {
+          "form": "readable",
+          "reason": "The number the mail server gave the message in its folder.",
+          "consumer": ["select", "update"]
+        },
+        "thread_id": {
+          "form": "readable",
+          "reason": "A random id shared by the messages of one conversation.",
+          "consumer": ["select"]
+        },
+        "msg_key": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.msg_key",
+          "of": "the Message-ID header and the sender, or sender, subject, date and size when there is no such header",
+          "reason": "Shows only whether two rows of one account are the same message. It is how everything else (spam verdicts, orders, alerts) stays attached to a message when the mail server renumbers it.",
+          "consumer": ["select"]
+        },
+        "message_id": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.message_id",
+          "holds": "text",
+          "what": "The Message-ID header.",
+          "consumer": ["select"]
+        },
+        "message_id_hash": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.message_id",
+          "of": "message_id",
+          "reason": "Shows only whether two rows of one account carry the same Message-ID header; replies are put into their conversation by it.",
+          "consumer": ["select"]
+        },
+        "in_reply_to": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.in_reply_to",
+          "holds": "text",
+          "what": "The In-Reply-To header.",
+          "consumer": ["select"]
+        },
+        "references": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.references",
+          "holds": "json",
+          "what": "The References header, as a list.",
+          "consumer": ["select"]
+        },
+        "envelope": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.envelope",
+          "holds": "json",
+          "what": "What a list row shows: subject, sender, recipients and the first words of the text.",
+          "consumer": ["select"]
+        },
+        "body_text": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.body_text",
+          "holds": "text",
+          "what": "The text of the message.",
+          "consumer": ["select"]
+        },
+        "body_html": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.body_html",
+          "holds": "text",
+          "what": "The formatted version of the message.",
+          "consumer": ["select"]
+        },
+        "raw_headers": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.raw_headers",
+          "holds": "json",
+          "what": "All headers.",
+          "consumer": ["select"]
+        },
+        "raw_source": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.raw_source",
+          "holds": "bytes",
+          "what": "The whole message as it arrived.",
+          "consumer": ["select"]
+        },
+        "raw_source_digest": {
+          "form": "digest",
+          "key": "account",
+          "domain": "message.raw_source",
+          "of": "raw_source",
+          "reason": "Shows only whether two rows of one account hold the same message, byte for byte. Before an archived message is removed from the mail server, its copy is checked against this.",
+          "consumer": ["select"]
+        },
+        "received_at": {
+          "form": "readable",
+          "reason": "When the message arrived. Lists are sorted by it.",
+          "consumer": ["select"]
+        },
+        "size_bytes": {
+          "form": "readable",
+          "reason": "How large the message is.",
+          "consumer": ["select"]
+        },
+        "modseq": {
+          "form": "readable",
+          "reason": "The mail server's change counter for the message.",
+          "consumer": ["select"]
+        },
+        "is_truncated": {
+          "form": "readable",
+          "reason": "Whether the message was too large to be copied in full.",
+          "consumer": ["select"]
+        },
+        "is_seen": {
+          "form": "readable",
+          "reason": "Read or unread.",
+          "consumer": ["select", "update"]
+        },
+        "is_flagged": {
+          "form": "readable",
+          "reason": "Starred or not.",
+          "consumer": ["select", "update"]
+        },
+        "is_answered": {
+          "form": "readable",
+          "reason": "Whether it was replied to.",
+          "consumer": ["select", "update"]
+        },
+        "is_draft": {
+          "form": "readable",
+          "reason": "Whether it is a draft.",
+          "consumer": ["select", "update"]
+        },
+        "is_deleted": {
+          "form": "readable",
+          "reason": "Whether it is marked for deletion.",
+          "consumer": ["select", "update"]
+        },
+        "keywords": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.keywords",
+          "holds": "json",
+          "what": "The tags on the message, as a list.",
+          "consumer": ["select", "update"]
+        },
+        "keywords_hashes": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.keyword",
+          "of": "each tag in keywords",
+          "array": true,
+          "reason": "Shows how many tags a message has and whether two messages of one account share one; the tags themselves cannot be read. The database compares them to see which tag was added or removed.",
+          "consumer": ["select", "update"]
+        },
+        "expunged_at": {
+          "form": "readable",
+          "reason": "When the message was removed.",
+          "consumer": ["select", "update"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "attachments": {
+      "holds": "One attachment of a message.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select"]
+        },
+        "message_id": {
+          "form": "readable",
+          "reason": "Which message the attachment belongs to.",
+          "consumer": ["select"]
+        },
+        "filename": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "attachment.filename",
+          "holds": "text",
+          "what": "The file's name.",
+          "consumer": ["select"]
+        },
+        "content_type": {
+          "form": "readable",
+          "reason": "The kind of file (PDF, picture, calendar invitation), so that invitations and pictures are found without opening every attachment.",
+          "consumer": ["select"]
+        },
+        "content_id": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "attachment.content_id",
+          "holds": "text",
+          "what": "The name the message's formatted text uses for an embedded picture.",
+          "consumer": ["select"]
+        },
+        "is_inline": {
+          "form": "readable",
+          "reason": "Whether the file is a picture inside the text rather than an attachment to save.",
+          "consumer": ["select"]
+        },
+        "size_bytes": {
+          "form": "readable",
+          "reason": "How large the file is.",
+          "consumer": ["select"]
+        },
+        "data": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "attachment.data",
+          "holds": "bytes",
+          "what": "The file.",
+          "consumer": ["select"]
+        },
+        "data_digest": {
+          "form": "digest",
+          "key": "account",
+          "domain": "attachment.data",
+          "of": "data",
+          "reason": "Shows only whether two attachments of one account are the same file. An archived copy is checked against it before the original is removed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "sync_state": {
+      "holds": "How far the copy of one mailbox has come.",
+      "consumer_delete": false,
+      "columns": {
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox.",
+          "consumer": ["select"]
+        },
+        "last_full_sync": {
+          "form": "readable",
+          "reason": "When the whole mailbox was last compared with the server.",
+          "consumer": ["select"]
+        },
+        "last_incr_sync": {
+          "form": "readable",
+          "reason": "When changes were last fetched.",
+          "consumer": ["select"]
+        },
+        "sync_tier": {
+          "form": "readable",
+          "reason": "Which of three methods the mail server allows for fetching changes.",
+          "consumer": ["select"]
+        },
+        "folders_synced": {
+          "form": "readable",
+          "reason": "How many folders are copied.",
+          "consumer": ["select"]
+        },
+        "folders_total": {
+          "form": "readable",
+          "reason": "How many folders there are.",
+          "consumer": ["select"]
+        },
+        "messages_synced": {
+          "form": "readable",
+          "reason": "How many messages are copied.",
+          "consumer": ["select"]
+        },
+        "error_count": {
+          "form": "readable",
+          "reason": "How many attempts in a row have failed.",
+          "consumer": ["select"]
+        },
+        "last_error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "sync_state.last_error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "last_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "sync_queue": {
+      "holds": "Changes waiting to be sent to the mail server.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": []
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox.",
+          "consumer": []
+        },
+        "message_id": {
+          "form": "readable",
+          "reason": "Which message.",
+          "consumer": []
+        },
+        "folder_id": {
+          "form": "readable",
+          "reason": "Which folder.",
+          "consumer": []
+        },
+        "action": {
+          "form": "readable",
+          "reason": "What is to be done: set or clear a mark, move, delete, create or delete a folder.",
+          "consumer": []
+        },
+        "payload": {
+          "form": "readable",
+          "reason": "What the action needs: folder ids, the mail server's message numbers, standard marks such as read or starred. A tag or a folder name is in it only in its encrypted form.",
+          "consumer": []
+        },
+        "error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "sync_queue.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": []
+        },
+        "status": {
+          "form": "readable",
+          "reason": "Whether the work is waiting, running, done or given up.",
+          "consumer": []
+        },
+        "attempts": {
+          "form": "readable",
+          "reason": "How often it was tried.",
+          "consumer": []
+        },
+        "max_attempts": {
+          "form": "readable",
+          "reason": "How often it may be tried.",
+          "consumer": []
+        },
+        "error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": []
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": []
+        },
+        "processed_at": {
+          "form": "readable",
+          "reason": "When it was done.",
+          "consumer": []
+        },
+        "next_retry_at": {
+          "form": "readable",
+          "reason": "When it is tried next.",
+          "consumer": []
+        }
+      }
+    },
+    "sync_audit": {
+      "holds": "A log of changes sent to the mail server.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox.",
+          "consumer": ["select"]
+        },
+        "direction": {
+          "form": "readable",
+          "reason": "Whether the change went to the server or came from it.",
+          "consumer": ["select"]
+        },
+        "action": {
+          "form": "readable",
+          "reason": "What was done: mark, move, delete, send.",
+          "consumer": ["select"]
+        },
+        "message_id": {
+          "form": "readable",
+          "reason": "Which message.",
+          "consumer": ["select"]
+        },
+        "folder_id": {
+          "form": "readable",
+          "reason": "Which folder.",
+          "consumer": ["select"]
+        },
+        "detail": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "sync_audit.detail",
+          "holds": "json",
+          "what": "What exactly was sent.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "outbox": {
+      "holds": "Messages to send, drafts to save and messages to put back onto the server.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox it is sent from.",
+          "consumer": ["select", "insert"]
+        },
+        "kind": {
+          "form": "readable",
+          "reason": "Whether this is a message to send, a draft, or a message to put back.",
+          "consumer": ["select", "insert"]
+        },
+        "draft": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "outbox.draft",
+          "holds": "json",
+          "what": "Sender, recipients, subject, text and reply headers of the message.",
+          "consumer": ["select", "insert"]
+        },
+        "raw_source": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.raw_source",
+          "holds": "bytes",
+          "what": "A whole message to put back as it was.",
+          "consumer": ["select", "insert"]
+        },
+        "target_folder_id": {
+          "form": "readable",
+          "reason": "Which folder a message is put back into.",
+          "consumer": ["select", "insert"]
+        },
+        "internal_date": {
+          "form": "readable",
+          "reason": "The arrival date a message put back keeps.",
+          "consumer": ["select", "insert"]
+        },
+        "replaces_message_id": {
+          "form": "readable",
+          "reason": "Which earlier draft this one replaces.",
+          "consumer": ["select", "insert"]
+        },
+        "status": {
+          "form": "readable",
+          "reason": "Whether it is waiting, being sent, sent or given up.",
+          "consumer": ["select"]
+        },
+        "error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "outbox.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "attempts": {
+          "form": "readable",
+          "reason": "How often sending was tried.",
+          "consumer": ["select"]
+        },
+        "max_attempts": {
+          "form": "readable",
+          "reason": "How often it may be tried.",
+          "consumer": ["select", "insert"]
+        },
+        "next_retry_at": {
+          "form": "readable",
+          "reason": "When it is tried next.",
+          "consumer": ["select"]
+        },
+        "sent_message_id": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "message.message_id",
+          "holds": "text",
+          "what": "The Message-ID header the message was sent with.",
+          "consumer": ["select"]
+        },
+        "sent_msg_key": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.msg_key",
+          "of": "the sent message",
+          "reason": "The fingerprint the sent message will have in the mailbox, so that it can be found there.",
+          "consumer": ["select"]
+        },
+        "sent_at": {
+          "form": "readable",
+          "reason": "When it was sent.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "outbox_attachments": {
+      "holds": "Files of a message to send.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "outbox_id": {
+          "form": "readable",
+          "reason": "Which message the file goes with.",
+          "consumer": ["select", "insert"]
+        },
+        "meta": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "outbox_attachment.meta",
+          "holds": "json",
+          "what": "File name, kind of file and, for a picture inside the text, its name there.",
+          "consumer": ["select", "insert"]
+        },
+        "data": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "attachment.data",
+          "holds": "bytes",
+          "what": "The file.",
+          "consumer": ["select", "insert"]
+        }
+      }
+    },
+    "sync_notifications": {
+      "holds": "Changes the mail server refused for good.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which mailbox.",
+          "consumer": ["select"]
+        },
+        "message_id": {
+          "form": "readable",
+          "reason": "Which message.",
+          "consumer": ["select"]
+        },
+        "folder_id": {
+          "form": "readable",
+          "reason": "Which folder.",
+          "consumer": ["select"]
+        },
+        "outbox_id": {
+          "form": "readable",
+          "reason": "Which message to send.",
+          "consumer": ["select"]
+        },
+        "error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "sync_notification.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "detail": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "sync_notification.detail",
+          "holds": "json",
+          "what": "What was attempted, with the subject and recipients of the message at that time.",
+          "consumer": ["select"]
+        },
+        "action": {
+          "form": "readable",
+          "reason": "What could not be done: mark, move, delete, send, save a draft.",
+          "consumer": ["select"]
+        },
+        "error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "acknowledged_at": {
+          "form": "readable",
+          "reason": "When the person dismissed the notice.",
+          "consumer": ["select", "update"]
+        },
+        "reverted_at": {
+          "form": "readable",
+          "reason": "When the local copy was put back to what the server holds.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "dav_accounts": {
+      "holds": "One calendar and contacts account.",
+      "consumer_delete": true,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "key_holder_id": {
+          "form": "readable",
+          "reason": "Whose keys open this account.",
+          "consumer": ["select", "insert"]
+        },
+        "name": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_account.name",
+          "holds": "text",
+          "what": "The name the person gave the account.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "connection": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_account.connection",
+          "holds": "json",
+          "what": "Server address, user name and password.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "is_active": {
+          "form": "readable",
+          "reason": "Whether the account is being synced or was paused.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "state": {
+          "form": "readable",
+          "reason": "Whether the account is syncing, waiting for its person to unlock, or failing.",
+          "consumer": ["select"]
+        },
+        "state_error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_account.state_error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "state_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "error_count": {
+          "form": "readable",
+          "reason": "How many attempts in a row have failed.",
+          "consumer": ["select"]
+        },
+        "discovered": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_account.discovered",
+          "holds": "json",
+          "what": "The addresses on the server where this person's calendars and address books are.",
+          "consumer": ["select"]
+        },
+        "has_calendars": {
+          "form": "readable",
+          "reason": "Whether the server offers calendars.",
+          "consumer": ["select"]
+        },
+        "has_addressbooks": {
+          "form": "readable",
+          "reason": "Whether the server offers address books.",
+          "consumer": ["select"]
+        },
+        "last_polled_at": {
+          "form": "readable",
+          "reason": "When the server was last asked for changes.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "dav_collections": {
+      "holds": "One calendar or address book.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account it belongs to.",
+          "consumer": ["select", "insert"]
+        },
+        "kind": {
+          "form": "readable",
+          "reason": "Calendar or address book.",
+          "consumer": ["select", "insert"]
+        },
+        "href": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_collection.href",
+          "holds": "text",
+          "what": "Its address on the server.",
+          "consumer": ["select"]
+        },
+        "href_hash": {
+          "form": "hash",
+          "key": "account",
+          "domain": "dav_collection.href",
+          "of": "href",
+          "reason": "Shows only whether two rows of one account hold the same address on the server; the value itself cannot be worked out from it.",
+          "consumer": ["select"]
+        },
+        "slug": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_collection.slug",
+          "holds": "text",
+          "what": "The last part of its address, chosen when it was created.",
+          "consumer": ["select", "insert"]
+        },
+        "display_name": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_collection.display_name",
+          "holds": "text",
+          "what": "Its name.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "color": {
+          "form": "readable",
+          "reason": "The colour it is drawn in.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "description": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_collection.description",
+          "holds": "text",
+          "what": "Its description.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "supported_components": {
+          "form": "readable",
+          "reason": "Whether it holds events, tasks or journal entries.",
+          "consumer": ["select"]
+        },
+        "read_only": {
+          "form": "readable",
+          "reason": "Whether the server allows changes.",
+          "consumer": ["select"]
+        },
+        "sync_tier": {
+          "form": "readable",
+          "reason": "Which of three methods the server allows for fetching changes.",
+          "consumer": ["select"]
+        },
+        "sync_token": {
+          "form": "readable",
+          "reason": "A marker the server hands out to say what has changed since. Servers make it up.",
+          "consumer": ["select"]
+        },
+        "ctag": {
+          "form": "readable",
+          "reason": "A marker the server changes whenever anything in the calendar or address book changes.",
+          "consumer": ["select"]
+        },
+        "initial_sync_done": {
+          "form": "readable",
+          "reason": "Whether its first full copy has finished.",
+          "consumer": ["select"]
+        },
+        "backfill_total": {
+          "form": "readable",
+          "reason": "How many entries it held when its first copy started.",
+          "consumer": ["select"]
+        },
+        "total_count": {
+          "form": "readable",
+          "reason": "How many entries it holds.",
+          "consumer": ["select"]
+        },
+        "last_synced_at": {
+          "form": "readable",
+          "reason": "When it was last compared with the server.",
+          "consumer": ["select"]
+        },
+        "last_full_reconcile_at": {
+          "form": "readable",
+          "reason": "When it was last compared entry by entry.",
+          "consumer": ["select"]
+        },
+        "sync_error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_collection.sync_error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "sync_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "deleted_at": {
+          "form": "readable",
+          "reason": "When it was removed.",
+          "consumer": ["select", "update"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "dav_objects": {
+      "holds": "One event, task, journal entry or contact.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account it belongs to.",
+          "consumer": ["select", "insert"]
+        },
+        "collection_id": {
+          "form": "readable",
+          "reason": "Which calendar or address book it is in.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "kind": {
+          "form": "readable",
+          "reason": "Calendar entry or contact.",
+          "consumer": ["select"]
+        },
+        "href": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_object.href",
+          "holds": "text",
+          "what": "Its address on the server.",
+          "consumer": ["select"]
+        },
+        "href_hash": {
+          "form": "hash",
+          "key": "account",
+          "domain": "dav_object.href",
+          "of": "href",
+          "reason": "Shows only whether two rows of one account hold the same address on the server; the value itself cannot be worked out from it.",
+          "consumer": ["select"]
+        },
+        "etag": {
+          "form": "readable",
+          "reason": "A marker the server changes whenever the entry changes. Empty while a change is on its way to the server.",
+          "consumer": ["select"]
+        },
+        "data": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_object.data",
+          "holds": "text",
+          "what": "The whole event or contact, as the server holds it.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "data_digest": {
+          "form": "digest",
+          "key": "account",
+          "domain": "dav_object.data",
+          "of": "data",
+          "reason": "Shows only whether an entry's content changed, so that saving the same content again does nothing.",
+          "consumer": ["select", "insert", "update"]
+        },
+        "uid_hash": {
+          "form": "hash",
+          "key": "account",
+          "domain": "dav_object.uid",
+          "of": "the UID inside data",
+          "reason": "Shows only whether two rows of one account are the same event or contact; an invitation is matched to its event by it.",
+          "consumer": ["select"]
+        },
+        "envelope": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_object.envelope",
+          "holds": "json",
+          "what": "What a list shows: title or name, time zone, organizer, guests, e-mail addresses.",
+          "consumer": ["select"]
+        },
+        "component": {
+          "form": "readable",
+          "reason": "Event, task, journal entry or contact.",
+          "consumer": ["select"]
+        },
+        "dtstart": {
+          "form": "readable",
+          "reason": "When an event starts. The calendar asks the database for a week or a month.",
+          "consumer": ["select"]
+        },
+        "dtend": {
+          "form": "readable",
+          "reason": "When an event ends.",
+          "consumer": ["select"]
+        },
+        "all_day": {
+          "form": "readable",
+          "reason": "Whether the event lasts whole days.",
+          "consumer": ["select"]
+        },
+        "is_recurring": {
+          "form": "readable",
+          "reason": "Whether the event repeats.",
+          "consumer": ["select"]
+        },
+        "has_exceptions": {
+          "form": "readable",
+          "reason": "Whether single dates of a repeating event were changed.",
+          "consumer": ["select"]
+        },
+        "is_group": {
+          "form": "readable",
+          "reason": "Whether a contact is a group of contacts.",
+          "consumer": ["select"]
+        },
+        "status": {
+          "form": "readable",
+          "reason": "Whether an event is confirmed, tentative or cancelled.",
+          "consumer": ["select"]
+        },
+        "sequence": {
+          "form": "readable",
+          "reason": "How often the organizer has changed the event.",
+          "consumer": ["select"]
+        },
+        "last_modified": {
+          "form": "readable",
+          "reason": "When the entry was last changed, as it says itself.",
+          "consumer": ["select"]
+        },
+        "size_bytes": {
+          "form": "readable",
+          "reason": "How large the entry is.",
+          "consumer": ["select"]
+        },
+        "deleted_at": {
+          "form": "readable",
+          "reason": "When it was removed.",
+          "consumer": ["select", "update"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "updated_at": {
+          "form": "readable",
+          "reason": "When the row last changed.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "dav_sync_queue": {
+      "holds": "Changes waiting to be sent to the calendar and contacts server.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": []
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account.",
+          "consumer": []
+        },
+        "collection_id": {
+          "form": "readable",
+          "reason": "Which calendar or address book.",
+          "consumer": []
+        },
+        "object_id": {
+          "form": "readable",
+          "reason": "Which entry.",
+          "consumer": []
+        },
+        "action": {
+          "form": "readable",
+          "reason": "What is to be done: save, move, delete, create or delete a calendar, rename it.",
+          "consumer": []
+        },
+        "payload": {
+          "form": "readable",
+          "reason": "What the action needs: ids, the server's change markers, a colour. Names and addresses are in it only in their encrypted form.",
+          "consumer": []
+        },
+        "error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_sync_queue.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": []
+        },
+        "status": {
+          "form": "readable",
+          "reason": "Whether the work is waiting, running, done or given up.",
+          "consumer": []
+        },
+        "attempts": {
+          "form": "readable",
+          "reason": "How often it was tried.",
+          "consumer": []
+        },
+        "max_attempts": {
+          "form": "readable",
+          "reason": "How often it may be tried.",
+          "consumer": []
+        },
+        "error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": []
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": []
+        },
+        "processed_at": {
+          "form": "readable",
+          "reason": "When it was done.",
+          "consumer": []
+        },
+        "next_retry_at": {
+          "form": "readable",
+          "reason": "When it is tried next.",
+          "consumer": []
+        }
+      }
+    },
+    "dav_notifications": {
+      "holds": "Changes the calendar and contacts server refused for good.",
+      "consumer_delete": false,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account.",
+          "consumer": ["select"]
+        },
+        "collection_id": {
+          "form": "readable",
+          "reason": "Which calendar or address book.",
+          "consumer": ["select"]
+        },
+        "object_id": {
+          "form": "readable",
+          "reason": "Which entry.",
+          "consumer": ["select"]
+        },
+        "error": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_notification.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "detail": {
+          "form": "sealed",
+          "key": "account",
+          "domain": "dav_notification.detail",
+          "holds": "json",
+          "what": "What was attempted.",
+          "consumer": ["select"]
+        },
+        "action": {
+          "form": "readable",
+          "reason": "What could not be done: mark, move, delete, send, save a draft.",
+          "consumer": ["select"]
+        },
+        "error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "acknowledged_at": {
+          "form": "readable",
+          "reason": "When the person dismissed the notice.",
+          "consumer": ["select", "update"]
+        },
+        "reverted_at": {
+          "form": "readable",
+          "reason": "When the local copy was put back to what the server holds.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "sign_in_probes": {
+      "holds": "A test of a server address and password before an account is created.",
+      "consumer_delete": true,
+      "columns": {
+        "id": {
+          "form": "readable",
+          "reason": "A random id. It names the row and says nothing about what is in it.",
+          "consumer": ["select", "insert"]
+        },
+        "key_holder_id": {
+          "form": "readable",
+          "reason": "Whose test it is.",
+          "consumer": ["select", "insert"]
+        },
+        "key_id": {
+          "form": "readable",
+          "reason": "A random name saying which key opens the request.",
+          "consumer": ["insert"]
+        },
+        "wrap_id": {
+          "form": "readable",
+          "reason": "The name under which that key was locked; built from ids.",
+          "consumer": ["insert"]
+        },
+        "wrapped": {
+          "form": "wrapped",
+          "reason": "The key the request is encrypted with, itself encrypted with the person's key.",
+          "consumer": ["insert"]
+        },
+        "request": {
+          "form": "sealed",
+          "key": "probe",
+          "domain": "probe.request",
+          "holds": "json",
+          "what": "The addresses, user names and passwords to test. Removed as soon as the test starts.",
+          "consumer": ["insert"]
+        },
+        "status": {
+          "form": "readable",
+          "reason": "Whether the test is waiting, running or done.",
+          "consumer": ["select"]
+        },
+        "imap_result": {
+          "form": "readable",
+          "reason": "Whether receiving mail worked.",
+          "consumer": ["select"]
+        },
+        "imap_error": {
+          "form": "sealed",
+          "key": "probe",
+          "domain": "probe.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "imap_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "smtp_result": {
+          "form": "readable",
+          "reason": "Whether sending mail worked.",
+          "consumer": ["select"]
+        },
+        "smtp_error": {
+          "form": "sealed",
+          "key": "probe",
+          "domain": "probe.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "smtp_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "dav_result": {
+          "form": "readable",
+          "reason": "Whether calendars and contacts worked.",
+          "consumer": ["select"]
+        },
+        "dav_error": {
+          "form": "sealed",
+          "key": "probe",
+          "domain": "probe.error",
+          "holds": "text",
+          "what": "The server's or the service's own error message, in full.",
+          "consumer": ["select"]
+        },
+        "dav_error_class": {
+          "form": "readable",
+          "reason": "The kind of failure (sign-in refused, host unreachable, ...), so that whoever runs the server can see what is wrong without reading the server's message.",
+          "consumer": ["select"]
+        },
+        "created_at": {
+          "form": "readable",
+          "reason": "When the row was written.",
+          "consumer": ["select"]
+        },
+        "started_at": {
+          "form": "readable",
+          "reason": "When the test started.",
+          "consumer": ["select"]
+        },
+        "finished_at": {
+          "form": "readable",
+          "reason": "When it finished.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "journal": {
+      "holds": "One line per change, saying that something changed and never what.",
+      "consumer_delete": false,
+      "columns": {
+        "seq": {
+          "form": "readable",
+          "reason": "A running number.",
+          "consumer": ["select"]
+        },
+        "xid": {
+          "form": "readable",
+          "reason": "The number of the database transaction that wrote the line; it is what lets readers miss none.",
+          "consumer": ["select"]
+        },
+        "tag": {
+          "form": "readable",
+          "reason": "A random number by which a reader recognises its place after the database was restored.",
+          "consumer": ["select"]
+        },
+        "at": {
+          "form": "readable",
+          "reason": "When the change happened.",
+          "consumer": ["select"]
+        },
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account changed.",
+          "consumer": ["select"]
+        },
+        "type": {
+          "form": "readable",
+          "reason": "What kind of thing changed: message, folder, event, contact.",
+          "consumer": ["select"]
+        },
+        "op": {
+          "form": "readable",
+          "reason": "Whether it was added, changed or removed.",
+          "consumer": ["select"]
+        },
+        "row_id": {
+          "form": "readable",
+          "reason": "The id of what changed.",
+          "consumer": ["select"]
+        },
+        "container_id": {
+          "form": "readable",
+          "reason": "The folder, calendar or address book it is in.",
+          "consumer": ["select"]
+        },
+        "old_container_id": {
+          "form": "readable",
+          "reason": "Where it was before, when it was moved.",
+          "consumer": ["select"]
+        },
+        "msg_key": {
+          "form": "hash",
+          "key": "account",
+          "domain": "message.msg_key",
+          "of": "the message",
+          "reason": "The message's fingerprint, the same as in the list of messages.",
+          "consumer": ["select"]
+        },
+        "changed": {
+          "form": "readable",
+          "reason": "Which fields changed, by name: read mark, folder, tags.",
+          "consumer": ["select"]
+        },
+        "origin": {
+          "form": "readable",
+          "reason": "Whether the change came from the mail server or from this application.",
+          "consumer": ["select"]
+        },
+        "replay": {
+          "form": "readable",
+          "reason": "Whether the line is about mail that was copied again after the mail server renumbered a folder.",
+          "consumer": ["select"]
+        }
+      }
+    },
+    "journal_floors": {
+      "holds": "How far the journal of one account has been cleared of old lines.",
+      "consumer_delete": false,
+      "columns": {
+        "account_id": {
+          "form": "readable",
+          "reason": "Which account.",
+          "consumer": ["select"]
+        },
+        "xid": {
+          "form": "readable",
+          "reason": "Position of the last line cleared.",
+          "consumer": ["select"]
+        },
+        "seq": {
+          "form": "readable",
+          "reason": "Position of the last line cleared.",
+          "consumer": ["select"]
+        }
+      }
+    }
+  }
+}

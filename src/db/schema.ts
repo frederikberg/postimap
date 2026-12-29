@@ -1,29 +1,50 @@
-import type { ColumnType, Generated } from "kysely";
+import type { Generated } from "kysely";
 
+/**
+ * The tables as `src/db/migrations/001_schema.ts` creates them. What each column holds and
+ * whether the database can read it is in `docs/classification.json`.
+ */
+
+/** A value encrypted before it was written (`src/seal/codec.ts`). */
+export type Sealed = Buffer;
+/** A keyed hash of a sealed value, 16 bytes. */
+export type BlindHash = Buffer;
+/** A keyed hash of a sealed value at full length, 32 bytes. */
+export type Digest = Buffer;
+/** What kind of failure a sealed error text describes. */
+export type ErrorClass =
+  | "sign_in_refused"
+  | "host_unreachable"
+  | "tls_failed"
+  | "timeout"
+  | "server_refused"
+  | "not_found"
+  | "conflict"
+  | "too_large"
+  | "internal";
+
+/** One mailbox. */
 export interface AccountTable {
   id: Generated<string>;
-  name: string;
-  imap_host: string;
-  imap_port: Generated<number>;
-  imap_user: string;
-  imap_password: Buffer;
-  smtp_host: string | null;
-  smtp_port: number | null;
-  smtp_user: string | null;
-  smtp_password: Buffer | null;
+  key_holder_id: string;
+  name: Sealed;
+  connection: Sealed;
   is_active: Generated<boolean>;
   state: Generated<string>;
-  state_error: string | null;
-  capabilities: unknown | null;
+  state_error: Sealed | null;
+  state_error_class: ErrorClass | null;
+  capabilities: Sealed | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
+/** One folder of a mailbox. */
 export interface FolderTable {
   id: Generated<string>;
   account_id: string;
-  imap_name: string;
-  display_name: string | null;
+  imap_name: Sealed;
+  imap_name_hash: BlindHash;
+  display_name: Sealed | null;
   separator: string | null;
   mailbox_id: string | null;
   special_use: string | null;
@@ -32,84 +53,67 @@ export interface FolderTable {
   highestmodseq: string | null;
   total_count: Generated<number>;
   unread_count: Generated<number>;
-  last_synced_at: Date | null;
-  sync_error: string | null;
-  /**
-   * The server's LSUB/LIST-EXTENDED answer. A server that tracks no subscription state
-   * reports every mailbox as subscribed, so true means "visible", never "the user picked
-   * this one".
-   */
   subscribed: Generated<boolean>;
-  /** Whether a consumer wants IMAP push for this folder. Consumer-writable. */
   idle_requested: Generated<boolean>;
-  /**
-   * PostIMAP's answer: 'off' | 'watching' | 'unsupported' | 'failed'. NULL means the folder
-   * has not been considered yet, which is what lets `sync.idle_folders` seed a preference
-   * exactly once.
-   */
   idle_status: string | null;
-  /** Set when the folder is absent from the latest IMAP LIST; cleared if it reappears. */
-  deleted_at: Date | null;
-  /** Flips true once this folder's initial full sync completes; gates backfill suppression. */
   initial_sync_done: Generated<boolean>;
-  /**
-   * How many messages the server held when this folder's backfill started -- the
-   * denominator for `total_count`. NULL until the backfill begins.
-   */
   backfill_total: number | null;
+  last_synced_at: Date | null;
+  sync_error: Sealed | null;
+  sync_error_class: ErrorClass | null;
+  deleted_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
+/** One message of a mailbox. */
 export interface MessageTable {
   id: Generated<string>;
   account_id: string;
   folder_id: string;
-  /** NULL while an optimistic app-initiated move is pending PostIMAP's IMAP MOVE. */
   imap_uid: string | null;
-  message_id: string | null;
-  subject: string | null;
-  from_addr: string | null;
-  to_addrs: unknown | null;
-  cc_addrs: unknown | null;
-  bcc_addrs: unknown | null;
-  reply_to: string | null;
-  in_reply_to: string | null;
-  references: string[] | null;
-  body_text: string | null;
-  body_html: string | null;
-  raw_headers: unknown | null;
-  raw_source: Buffer | null;
+  thread_id: Generated<string>;
+  msg_key: BlindHash;
+  message_id: Sealed | null;
+  message_id_hash: BlindHash | null;
+  in_reply_to: Sealed | null;
+  references: Sealed | null;
+  envelope: Sealed;
+  body_text: Sealed | null;
+  body_html: Sealed | null;
+  raw_headers: Sealed | null;
+  raw_source: Sealed | null;
+  raw_source_digest: Digest | null;
   received_at: Date | null;
   size_bytes: number | null;
   modseq: string | null;
+  is_truncated: Generated<boolean>;
   is_seen: Generated<boolean>;
   is_flagged: Generated<boolean>;
   is_answered: Generated<boolean>;
   is_draft: Generated<boolean>;
   is_deleted: Generated<boolean>;
-  keywords: Generated<string[]>;
-  /** Set when the message is gone from the IMAP server (distinct from the \Deleted flag). */
+  keywords: Sealed | null;
+  keywords_hashes: Generated<Buffer[]>;
   expunged_at: Date | null;
-  /** Set when the message exceeded storage.max_message_bytes: body/attachments were never fetched. */
-  is_truncated: Generated<boolean>;
-  /** Resolved via references/in_reply_to on insert; see resolveThreadId in threading.ts. */
-  thread_id: Generated<string>;
-  search_vector: ColumnType<string, never, never>;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
+/** One attachment of a message. */
 export interface AttachmentTable {
   id: Generated<string>;
   message_id: string;
-  filename: string | null;
+  filename: Sealed | null;
   content_type: string | null;
-  content_id: string | null;
+  content_id: Sealed | null;
+  is_inline: Generated<boolean>;
   size_bytes: number | null;
-  data: Buffer | null;
+  data: Sealed | null;
+  data_digest: Digest | null;
 }
 
+/** Changes waiting to be sent to the mail server. */
 export interface SyncQueueTable {
   id: Generated<string>;
   account_id: string;
@@ -120,12 +124,14 @@ export interface SyncQueueTable {
   status: Generated<string>;
   attempts: Generated<number>;
   max_attempts: Generated<number>;
-  error: string | null;
+  error: Sealed | null;
+  error_class: ErrorClass | null;
   created_at: Generated<Date>;
   processed_at: Date | null;
-  next_retry_at: Generated<Date>;
+  next_retry_at: Generated<Date | null>;
 }
 
+/** How far the copy of one mailbox has come. */
 export interface SyncStateTable {
   account_id: string;
   last_full_sync: Date | null;
@@ -135,10 +141,12 @@ export interface SyncStateTable {
   folders_total: Generated<number>;
   messages_synced: Generated<string>;
   error_count: Generated<number>;
-  last_error: string | null;
+  last_error: Sealed | null;
+  last_error_class: ErrorClass | null;
   updated_at: Generated<Date>;
 }
 
+/** A log of changes sent to the mail server. */
 export interface SyncAuditTable {
   id: Generated<string>;
   account_id: string;
@@ -146,17 +154,11 @@ export interface SyncAuditTable {
   action: string;
   message_id: string | null;
   folder_id: string | null;
-  detail: unknown | null;
+  detail: Sealed | null;
   created_at: Generated<Date>;
 }
 
-/**
- * A write that never reached the server, kept until a consumer acknowledges it.
- *
- * One row per operation that reaches a terminal failure. `message_id`, `folder_id` and
- * `outbox_id` are nullable because retention outlives none of them -- `detail` carries
- * enough identity to render the row after they are gone.
- */
+/** Changes the mail server refused for good. */
 export interface SyncNotificationTable {
   id: Generated<string>;
   account_id: string;
@@ -164,53 +166,46 @@ export interface SyncNotificationTable {
   message_id: string | null;
   folder_id: string | null;
   outbox_id: string | null;
-  error: string | null;
-  detail: unknown | null;
-  /** The only consumer-writable column on this table. */
+  error: Sealed | null;
+  error_class: ErrorClass | null;
+  detail: Sealed | null;
   acknowledged_at: Date | null;
-  /** Set once the folder has been re-read, so the mirror now shows the server's truth. */
   reverted_at: Date | null;
   created_at: Generated<Date>;
 }
 
+/** Messages to send, drafts to save and messages to put back onto the server. */
 export interface OutboxTable {
   id: Generated<string>;
   account_id: string;
   kind: string;
-  from_addr: string | null;
-  to_addrs: unknown | null;
-  cc_addrs: unknown | null;
-  bcc_addrs: unknown | null;
-  subject: string | null;
-  body_text: string | null;
-  body_html: string | null;
-  in_reply_to: string | null;
-  references: string[] | null;
+  draft: Sealed | null;
+  raw_source: Sealed | null;
+  target_folder_id: string | null;
+  internal_date: Date | null;
+  replaces_message_id: string | null;
   status: Generated<string>;
-  error: string | null;
+  error: Sealed | null;
+  error_class: ErrorClass | null;
   attempts: Generated<number>;
   max_attempts: Generated<number>;
-  sent_message_id: string | null;
-  replaces_message_id: string | null;
+  next_retry_at: Generated<Date>;
+  sent_message_id: Sealed | null;
+  sent_msg_key: BlindHash | null;
+  sent_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
-  sent_at: Date | null;
-  next_retry_at: Generated<Date>;
-  raw_source: Buffer | null;
-  target_folder_id: string | null;
-  flags: string[] | null;
-  internal_date: Date | null;
 }
 
+/** Files of a message to send. */
 export interface OutboxAttachmentTable {
   id: Generated<string>;
   outbox_id: string;
-  filename: string | null;
-  content_type: string | null;
-  data: Buffer | null;
-  content_id: string | null;
+  meta: Sealed;
+  data: Sealed;
 }
 
+/** The version of this schema and of the running service. */
 export interface PostimapInfoTable {
   singleton: Generated<boolean>;
   contract_version: number;
@@ -218,36 +213,36 @@ export interface PostimapInfoTable {
   updated_at: Generated<Date>;
 }
 
+/** One calendar and contacts account. */
 export interface DavAccountTable {
   id: Generated<string>;
-  name: string;
-  /** The discovery URL, e.g. https://cloud.example.org/remote.php/dav/ */
-  url: string;
-  username: string;
-  password: Buffer;
+  key_holder_id: string;
+  name: Sealed;
+  connection: Sealed;
   is_active: Generated<boolean>;
   state: Generated<string>;
-  state_error: string | null;
-  principal_url: string | null;
-  calendar_home_url: string | null;
-  addressbook_home_url: string | null;
-  last_polled_at: Date | null;
+  state_error: Sealed | null;
+  state_error_class: ErrorClass | null;
   error_count: Generated<number>;
+  discovered: Sealed | null;
+  has_calendars: Generated<boolean>;
+  has_addressbooks: Generated<boolean>;
+  last_polled_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
+/** One calendar or address book. */
 export interface DavCollectionTable {
   id: Generated<string>;
   account_id: string;
   kind: string;
-  /** Server path. NULL until a consumer-created collection exists on the server. */
-  href: string | null;
-  /** The last path segment the consumer chose on insert. */
-  slug: string;
-  display_name: string | null;
+  href: Sealed | null;
+  href_hash: BlindHash | null;
+  slug: Sealed;
+  display_name: Sealed | null;
   color: string | null;
-  description: string | null;
+  description: Sealed | null;
   supported_components: string[] | null;
   read_only: Generated<boolean>;
   sync_tier: string | null;
@@ -258,38 +253,35 @@ export interface DavCollectionTable {
   total_count: Generated<number>;
   last_synced_at: Date | null;
   last_full_reconcile_at: Date | null;
-  sync_error: string | null;
+  sync_error: Sealed | null;
+  sync_error_class: ErrorClass | null;
   deleted_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
+/** One event, task, journal entry or contact. */
 export interface DavObjectTable {
   id: Generated<string>;
   account_id: string;
   collection_id: string;
-  /** NULL = created here, not yet on the server. */
-  href: string | null;
-  /** NULL = local change not yet acknowledged; the imap_uid IS NULL idiom. */
-  etag: string | null;
   kind: string;
-  /** The verbatim iCalendar/vCard body -- the unit of sync is the whole resource. */
-  data: string;
-  uid: string | null;
+  href: Sealed | null;
+  href_hash: BlindHash | null;
+  etag: string | null;
+  data: Sealed;
+  data_digest: Digest;
+  uid_hash: BlindHash | null;
+  envelope: Sealed | null;
   component: string | null;
-  /** vCard FN for a contact. */
-  summary: string | null;
   dtstart: Date | null;
   dtend: Date | null;
-  dtstart_tz: string | null;
   all_day: Generated<boolean>;
   is_recurring: Generated<boolean>;
   has_exceptions: Generated<boolean>;
+  is_group: Generated<boolean>;
   status: string | null;
   sequence: number | null;
-  organizer: string | null;
-  attendees: unknown | null;
-  emails: string[] | null;
   last_modified: Date | null;
   size_bytes: number | null;
   deleted_at: Date | null;
@@ -297,7 +289,7 @@ export interface DavObjectTable {
   updated_at: Generated<Date>;
 }
 
-/** Internal outbound work queue for DAV writes -- never granted to consumers. */
+/** Changes waiting to be sent to the calendar and contacts server. */
 export interface DavSyncQueueTable {
   id: Generated<string>;
   account_id: string;
@@ -308,54 +300,96 @@ export interface DavSyncQueueTable {
   status: Generated<string>;
   attempts: Generated<number>;
   max_attempts: Generated<number>;
-  error: string | null;
+  error: Sealed | null;
+  error_class: ErrorClass | null;
   created_at: Generated<Date>;
   processed_at: Date | null;
-  next_retry_at: Generated<Date>;
+  next_retry_at: Generated<Date | null>;
 }
 
-/**
- * A DAV write that never reached the server, kept until a consumer acknowledges it. Same
- * shape and retention rule as sync_notifications, kept as its own table rather than widened
- * columns on that one -- see docs/consumer-contract.md.
- */
+/** Changes the calendar and contacts server refused for good. */
 export interface DavNotificationTable {
   id: Generated<string>;
   account_id: string;
   action: string;
   collection_id: string | null;
   object_id: string | null;
-  error: string | null;
-  detail: unknown | null;
+  error: Sealed | null;
+  error_class: ErrorClass | null;
+  detail: Sealed | null;
   acknowledged_at: Date | null;
   reverted_at: Date | null;
   created_at: Generated<Date>;
 }
 
-/** A consumer's request to test credentials, and its result -- see docs/consumer-contract.md. */
+/** A test of a server address and password before an account is created. */
 export interface SignInProbeTable {
   id: Generated<string>;
+  key_holder_id: string;
+  key_id: Buffer;
+  wrap_id: string;
+  wrapped: Buffer;
+  request: Sealed | null;
   status: Generated<string>;
-  imap_host: string | null;
-  imap_port: number | null;
-  imap_user: string | null;
-  imap_password: Buffer | null;
   imap_result: string | null;
-  imap_error: string | null;
-  smtp_host: string | null;
-  smtp_port: number | null;
-  smtp_user: string | null;
-  smtp_password: Buffer | null;
+  imap_error: Sealed | null;
+  imap_error_class: ErrorClass | null;
   smtp_result: string | null;
-  smtp_error: string | null;
-  dav_url: string | null;
-  dav_username: string | null;
-  dav_password: Buffer | null;
+  smtp_error: Sealed | null;
+  smtp_error_class: ErrorClass | null;
   dav_result: string | null;
-  dav_error: string | null;
+  dav_error: Sealed | null;
+  dav_error_class: ErrorClass | null;
   created_at: Generated<Date>;
   started_at: Date | null;
   finished_at: Date | null;
+}
+
+/** One row per person whose keys open accounts: which version of their key is the current one. */
+export interface KeyHolderTable {
+  id: string;
+  generation: string;
+  key_id: string;
+  updated_at: Generated<Date>;
+}
+
+/** The keys of one mail, calendar or contacts account, each locked with its person's key. */
+export interface AccountKeyTable {
+  id: Generated<string>;
+  account_id: string | null;
+  dav_account_id: string | null;
+  purpose: string;
+  key_id: Buffer | null;
+  wrap_id: string;
+  wrapped: Buffer;
+  retired_at: Date | null;
+  resealed_at: Date | null;
+  created_at: Generated<Date>;
+}
+
+/** One line per change, saying that something changed and never what. */
+export interface JournalTable {
+  seq: Generated<string>;
+  xid: Generated<string>;
+  tag: Generated<number>;
+  at: Generated<Date>;
+  account_id: string;
+  type: string;
+  op: string;
+  row_id: string;
+  container_id: string | null;
+  old_container_id: string | null;
+  msg_key: BlindHash | null;
+  changed: string[] | null;
+  origin: string;
+  replay: Generated<boolean>;
+}
+
+/** How far the journal of one account has been cleared of old lines. */
+export interface JournalFloorTable {
+  account_id: string;
+  xid: string;
+  seq: string;
 }
 
 export interface Database {
@@ -376,4 +410,8 @@ export interface Database {
   dav_sync_queue: DavSyncQueueTable;
   dav_notifications: DavNotificationTable;
   sign_in_probes: SignInProbeTable;
+  key_holders: KeyHolderTable;
+  account_keys: AccountKeyTable;
+  journal: JournalTable;
+  journal_floors: JournalFloorTable;
 }
