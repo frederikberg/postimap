@@ -414,10 +414,13 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
 
   test("updating display_name, color and description enqueues proppatch, and the server reports the new values", async () => {
     const collection = await createCalendar("props");
+    const seal = sealOf(ctx.davAccountId);
 
     await ctx.pgSql`
       UPDATE dav_collections
-      SET display_name = 'Renamed', color = '#112233FF', description = 'A description'
+      SET display_name = ${seal.sealText("dav_collection.display_name", "Renamed")},
+          color = '#112233FF',
+          description = ${seal.sealText("dav_collection.description", "A description")}
       WHERE id = ${collection.id}
     `;
     await makeOutbound().drain(ctx.davAccountId);
@@ -437,7 +440,7 @@ describe("E2E: DAV account sync -- discovery and outbound", () => {
   test("reconciliation keeps a consumer's rename until its proppatch has landed", async () => {
     const collection = await createCalendar("rename-race");
 
-    await ctx.pgSql`UPDATE dav_collections SET display_name = 'Consumer Name' WHERE id = ${collection.id}`;
+    await ctx.pgSql`UPDATE dav_collections SET display_name = ${sealOf(ctx.davAccountId).sealText("dav_collection.display_name", "Consumer Name")} WHERE id = ${collection.id}`;
     // A cycle runs before the queue drains; the server still says 'rename-race'.
     await discoverAndReconcile();
     const mid = (
