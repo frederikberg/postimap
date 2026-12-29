@@ -20,7 +20,8 @@ export interface ImapRelay extends Relay {
 export async function startImapRelay(): Promise<ImapRelay> {
   const sockets = new Set<net.Socket>();
   let rule: ((command: string) => Fate) | null = null;
-  let hidden: string[] = [];
+  // Compressed, the commands could not be read.
+  let hidden = ["COMPRESS=DEFLATE"];
   let away = false;
   let deaf = false;
 
@@ -81,7 +82,7 @@ export async function startImapRelay(): Promise<ImapRelay> {
       rule = next;
     },
     hide: (...names) => {
-      hidden = names;
+      hidden = ["COMPRESS=DEFLATE", ...names];
     },
     cut,
     outage: async (ms) => {

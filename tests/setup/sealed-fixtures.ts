@@ -109,7 +109,15 @@ const SEALERS: Record<string, (row: Row) => Row> = {
       draft: seal.sealJson("outbox.draft", draft),
       raw_source: raw_source ? seal.seal("message.raw_source", raw_source as Buffer) : null,
       sent_message_id: seal.sealText("message.message_id", sentId),
-      sent_msg_key: sentId && seal.hash("message.message_id", sentId),
+      sent_msg_key:
+        sentId &&
+        seal.msgKey({
+          messageId: sentId,
+          from: (draft.from as string | null | undefined) ?? null,
+          subject: null,
+          receivedAt: null,
+          sizeBytes: null,
+        }),
     };
   },
 
