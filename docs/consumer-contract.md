@@ -504,6 +504,9 @@ know what changed reads the journal.
   folder and, not finding it, ends the row as `dead` with the class `unconfirmed` and does
   not send it again. The notification carries the draft's subject and recipients; a person
   decides whether to send once more, as a new row.
+- A `sent` row can have a notification too. `recipients`: the server took the message and
+  refused some of its recipients, who will not get it; `detail.to` names them. `sent_copy`: the
+  message went out and its copy could not be put into the Sent folder.
 - `sent_msg_key` is the `msg_key` the message has in `messages` once it syncs back.
 - `replaces_message_id` names a message this row supersedes; it is removed after the
   replacement is on the server.

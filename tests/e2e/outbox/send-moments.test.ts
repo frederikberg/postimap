@@ -84,6 +84,29 @@ describe("E2E: a mail is never sent twice and never lost, whatever breaks while 
     expect(await countOnServer(ctx.mua, "Sent")).toBe(1);
   });
 
+  test("a recipient the server refuses while it takes the mail for the others is told of", async () => {
+    ctx = await setupMoment("send-partly", ["Sent"]);
+    ctx.smtp.refuse("nobody@elsewhere.test", "550 5.1.1 no such user");
+    await insertMail(ctx, {
+      subject: "moment",
+      to: ["friend@elsewhere.test", "nobody@elsewhere.test"],
+    });
+    await ctx.start();
+
+    await settled("sent");
+    await aWhile();
+    expect(ctx.smtp.mails.map((mail) => mail.recipients)).toEqual([["friend@elsewhere.test"]]);
+    const notices = await ctx.rows("sync_notifications");
+    expect(notices).toMatchObject([
+      {
+        action: "recipients",
+        error_class: "server_refused",
+        detail: { subject: "moment", to: ["nobody@elsewhere.test"] },
+      },
+    ]);
+    expect(notices[0].error).toContain("no such user");
+  });
+
   test("the line breaks before the end: nothing left, and it is sent on the next attempt", async () => {
     ctx = await setupMoment("send-early", ["Sent"]);
     const pause = await pauseAt(ctx.pgSql, {
