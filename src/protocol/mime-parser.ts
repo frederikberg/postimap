@@ -9,6 +9,8 @@ export interface ParsedMessage {
   to: string[] | null;
   cc: string[] | null;
   bcc: string[] | null;
+  /** The names the recipients of `to`, `cc` and `bcc` were written with, by address. */
+  names: Record<string, string>;
   replyTo: string | null;
   inReplyTo: string | null;
   references: string[] | null;
@@ -109,6 +111,24 @@ function extractAddresses(addr: AddressObject | AddressObject[] | undefined): st
   return addresses.length > 0 ? addresses : null;
 }
 
+/** The name of every address that carries one. */
+export function namesByAddress(
+  entries: { name?: string; address?: string }[],
+): Record<string, string> {
+  return Object.fromEntries(
+    entries.flatMap(({ name, address }) => {
+      const named = name?.trim();
+      return address && named && named !== address ? [[address, named]] : [];
+    }),
+  );
+}
+
+function recipientNames(
+  ...fields: (AddressObject | AddressObject[] | undefined)[]
+): Record<string, string> {
+  return namesByAddress(fields.flatMap((field) => [field ?? []].flat()).flatMap((o) => o.value));
+}
+
 /** Extract a single address string from an AddressObject */
 function extractSingleAddress(addr: AddressObject | undefined): string | null {
   if (!addr) return null;
@@ -194,6 +214,7 @@ export async function parseMessage(rawSource: Buffer): Promise<ParsedMessage> {
     to: extractAddresses(parsed.to),
     cc: extractAddresses(parsed.cc),
     bcc: extractAddresses(parsed.bcc),
+    names: recipientNames(parsed.to, parsed.cc, parsed.bcc),
     replyTo: extractSingleAddress(parsed.replyTo),
     inReplyTo: parsed.inReplyTo ?? null,
     references: normalizeReferences(parsed.references),

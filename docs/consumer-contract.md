@@ -347,9 +347,10 @@ The consumer may delete rows.
 | `created_at` | readable | read | When the row was written. |
 | `updated_at` | readable | read | When the row last changed. |
 
-- `envelope` is `{"subject", "from", "to", "cc", "bcc", "reply_to", "snippet"}`: `subject`,
-  `from` and `reply_to` are header text or null; `to`, `cc`, `bcc` are lists of header
-  text; `snippet` is the first 200 characters of the message's text with every run of
+- `envelope` is `{"subject", "from", "to", "cc", "bcc", "reply_to", "names", "snippet"}`: `subject`,
+  `from` and `reply_to` are header text or null; `to`, `cc`, `bcc` are lists of addresses;
+  `names` maps each address of those three that was written with a name to that name, and is
+  empty when none was; `snippet` is the first 200 characters of the message's text with every run of
   white space turned into one space, empty when there is no text. A list of mail opens
   this one value per row and nothing else.
 - `message_id`, `in_reply_to` and the entries of `references` keep their angle brackets.
