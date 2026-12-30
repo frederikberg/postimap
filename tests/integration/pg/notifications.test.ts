@@ -41,6 +41,7 @@ const config: RetentionConfig = {
   auditDays: 90,
   notificationsDays: 90,
   journalDays: 30,
+  clearOutboxAfterDays: 14,
 };
 
 function daysAgo(days: number): Date {
