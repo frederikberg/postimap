@@ -312,3 +312,26 @@ describe("the first words of a message", () => {
     expect(snippetOf(text)).toBe(first);
   });
 });
+
+describe("parseMessage — recipient names", () => {
+  test("keeps the name each recipient was written with, by address", async () => {
+    const parsed = await parseMessage(
+      Buffer.from(
+        [
+          "From: me@example.com",
+          "To: =?utf-8?Q?Anna_M=C3=BCller?= <anna@example.org>, bare@example.org",
+          "Cc: Ben Keller <ben@example.org>",
+          'Bcc: "carl@example.org" <carl@example.org>',
+          "Subject: names",
+          "",
+          "text",
+        ].join("\r\n"),
+      ),
+    );
+
+    expect(parsed.names).toEqual({
+      "anna@example.org": "Anna Müller",
+      "ben@example.org": "Ben Keller",
+    });
+  });
+});
