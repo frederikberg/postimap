@@ -80,6 +80,7 @@ const LOST_CODES = new Set([
   "ECONNECTION",
   "NoConnection",
   "EConnectionClosed",
+  "UND_ERR_SOCKET",
 ]);
 
 function isTlsCode(code: string): boolean {

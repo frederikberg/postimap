@@ -113,7 +113,11 @@ CalDAV and CardDAV get the same shape in `dav_accounts`, `dav_collections` and `
 - discovery from one URL;
 - a per-collection change-detection tier: RFC 6578 `sync-collection`, `getctag`, or an etag diff;
 - conditional writes, with the server winning a conflict;
-- a periodic full etag reconcile that catches a server silently accepting a stale token.
+- a periodic full etag reconcile that catches a server silently accepting a stale token;
+- writes that wait while the server is away. Before a refusal counts against an entry, and before a
+  404 is believed, the server has to answer for the account; otherwise the account goes into `error`,
+  is retried, and the queue starts again where it stopped. An answer that is no DAV answer (503, a
+  proxy's error page) is an error too, never an empty listing.
 
 An object row is the whole iCalendar or vCard resource; recurrence is a consumer's to expand.
 

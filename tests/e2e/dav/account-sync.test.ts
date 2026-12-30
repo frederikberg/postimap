@@ -42,7 +42,14 @@ afterAll(async () => {
 });
 
 function makeOutbound(): DavOutboundProcessor {
-  return new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000, sealOf);
+  return new DavOutboundProcessor(
+    ctx.db,
+    ctx.databaseUrl,
+    () => client,
+    60_000,
+    sealOf,
+    () => {},
+  );
 }
 
 /**

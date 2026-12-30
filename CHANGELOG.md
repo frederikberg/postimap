@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A message's `envelope` carries `names`, the name each recipient was written with, by address, so that a list of sent mail can name people without opening anything else
 - `messages.removed_at` says when the mail server had carried out a removal the consumer asked for. Until then a consumer could only wait and conclude it from the lack of a failure, which is wrong while an account is locked
 
+- `dav_accounts.waiting_since` says since when something a consumer wrote waits for a calendar server that does not answer
+- The `detail` of a `dav_notifications` row names the event, contact or collection it is about (`summary`)
+
 ### Changed
+- An event or contact the server refuses stays in `dav_objects` as it was written, and writing it once more queues a new attempt. One that never reached the server was marked removed
 - **Version 2, as a user sees it.** What a person would recognise as theirs — message content, calendar and contact entries, server connections, outgoing drafts — is encrypted with the account's key before it is stored, and the database keeps only ids, folder membership, marks, dates, sizes and queue states. The keys come from the keeper service and are held in memory only, never written to the database. An account without its keys is paused (state `locked`): nothing is synced, retried or queued for it. The consumer contract is version 2, and there is no upgrade path — a version 1 database cannot be upgraded in place.
 - **Contract version 2.** Everything a person would recognise as theirs is encrypted by the service that writes it; the database keeps ids, folder membership, marks, dates, sizes and queue states. `docs/consumer-contract.md` is rewritten for it and `docs/classification.json` lists every column with its form, its reason or key, and what the consumer role may do with it. A version 1 database cannot be upgraded in place
 - The schema is one migration. Sealed columns have the type `sealed`, which refuses bytes that are not a sealed value; keyed hashes (`blind_hash`) and digests (`digest`) stand beside them where the database has to tell equal from different: `msg_key`, `message_id_hash`, `imap_name_hash`, `keywords_hashes`, `raw_source_digest`, `data_digest`, `uid_hash`, `href_hash`
@@ -31,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ENCRYPTION_KEY`, and the chart's `secret.encryptionKey` and `existingSecretKeys.encryptionKey`: account passwords are encrypted with the account's key
 
 ### Fixed
+- An event, contact, change or removal entered while the calendar server was away was given up after 45 seconds, a new event with it. It now waits, for days if need be, until the server answers again
+- A calendar server in maintenance, or a proxy answering in its place, made every calendar and address book look removed, and a removal or a move sent in that moment count as done
+- An event entered into a calendar that was still being created on the server could be given up before the calendar was there
 - A mark set by the consumer (read, starred, a keyword) could vanish from the database for a few seconds when a sync cycle was already holding the server's older answer about the message. A consumer that copied the row in that moment, to archive it, kept the copy without the mark
 - A message's first words in `envelope` begin with what somebody wrote: separators, the header block of a forwarded message and "view in your browser" lines are left out
 - The kind of a file and the colour and components of a calendar are stored in their own form only, so no text a sender or a server wrote stays readable there

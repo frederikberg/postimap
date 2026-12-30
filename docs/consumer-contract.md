@@ -331,7 +331,8 @@ The consumer may delete rows.
 | `raw_headers` | sealed | read | All headers. `message.raw_headers`, json |
 | `raw_source` | sealed | read | The whole message as it arrived. `message.raw_source`, bytes |
 | `raw_source_digest` | digest | read | Of raw_source, `message.raw_source`. Shows only whether two rows of one account hold the same message, byte for byte. Before an archived message is removed from the mail server, its copy is checked against this. |
-| `received_at` | readable | read | When the message arrived. Lists are sorted by it. |
+| `received_at` | readable | read | The date the sender wrote into the message, or when it arrived if there is none. Lists are sorted by it. |
+| `arrived_at` | readable | read | When the message arrived at the mail server. Whether mail is new or late is told by it. |
 | `size_bytes` | readable | read | How large the message is. |
 | `modseq` | readable | read | The mail server's change counter for the message. |
 | `is_truncated` | readable | read | Whether the message was too large to be copied in full. |
@@ -489,6 +490,7 @@ know what changed reads the journal.
 | `sent_message_id` | sealed | read | The Message-ID header the message was sent with. `message.message_id`, text |
 | `sent_msg_key` | hash | read | Of the sent message, `message.msg_key`. The fingerprint the sent message will have in the mailbox, so that it can be found there. |
 | `sent_at` | readable | read | When it was sent. |
+| `cleared_at` | readable | read | When the content of a finished entry was removed. The row stays, so that nothing is sent twice. |
 | `created_at` | readable | read | When the row was written. |
 | `updated_at` | readable | read | When the row last changed. |
 
@@ -743,6 +745,7 @@ server holds, read, edited and written back as a whole. Recurrence is not expand
 | `has_calendars` | readable | read | Whether the server offers calendars. |
 | `has_addressbooks` | readable | read | Whether the server offers address books. |
 | `last_polled_at` | readable | read | When the server was last asked for changes. |
+| `waiting_since` | readable | read | Since when something entered here has been waiting for the server. Empty while the server answers. |
 | `created_at` | readable | read | When the row was written. |
 | `updated_at` | readable | read | When the row last changed. |
 
@@ -751,6 +754,12 @@ The consumer may delete rows.
 `connection` is `{"url", "username", "password"}`; `url` is where discovery starts.
 `discovered` is `{"principal_url", "calendar_home_url", "addressbook_home_url"}`. Each
 account polls every `dav.poll_seconds`; the `sync` command wakes it early.
+
+While the server does not answer for an account (it is away, in maintenance, or refuses the
+password), `state` is `error` and the connection is tried again with pauses that grow to five
+minutes. What a consumer wrote waits for as long as that takes: it is neither tried nor given
+up. `waiting_since` is when the oldest write that waits was made, brought up to date with each
+try.
 
 ### `dav_collections`
 
@@ -848,6 +857,13 @@ object in it. No row delete, no re-parenting, no change of `slug`.
 | `acknowledged_at` | readable | update | When the person dismissed the notice. |
 | `reverted_at` | readable | read | When the local copy was put back to what the server holds. |
 | `created_at` | readable | read | When the row was written. |
+
+One row per write the server refused for good while it was answering otherwise. `detail` is
+`{"attempted", "attempts", "summary"}`; `summary` is the event's title, the contact's name or
+the collection's name as the consumer wrote it. A refused object stays in `dav_objects` with the
+consumer's `data`, also one the server never had: writing `data` once more queues a new attempt.
+Two exceptions: with `reverted_at` set the server's version is in the row, and a new object
+whose UID the server holds already is removed, the server's own being mirrored beside it.
 
 ### `dav_sync_queue`
 

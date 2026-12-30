@@ -88,7 +88,14 @@ beforeAll(async () => {
     events.push(JSON.parse(payload) as DavEvent);
   });
 
-  outbound = new DavOutboundProcessor(ctx.db, ctx.databaseUrl, () => client, 60_000, sealOf);
+  outbound = new DavOutboundProcessor(
+    ctx.db,
+    ctx.databaseUrl,
+    () => client,
+    60_000,
+    sealOf,
+    () => {},
+  );
   await outbound.start();
   accountSync = new DavAccountSync(ctx.davAccountId, ctx.db, config, ctx.vault, outbound);
 });
