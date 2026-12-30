@@ -66,6 +66,7 @@ const UNKNOWN_STATE: ServerCollectionState = { syncToken: null, ctag: null };
  */
 export class DavAccountSync {
   private state: DavAccountState = "created";
+  /** Null while the server does not answer for this account: nothing is sent then. */
   private client: DavClient | null = null;
   private periodicTimer: ReturnType<typeof setInterval> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -133,13 +134,13 @@ export class DavAccountSync {
         tlsRejectUnauthorized: this.config.TLS_REJECT_UNAUTHORIZED,
         requestTimeoutMs: this.config.REQUEST_TIMEOUT_SECONDS * 1_000,
       });
-      this.client = client;
 
       const homes = await discoverHomes(client);
       throwIfAborted(signal);
       if (!homes.principalUrl) {
         throw new OperationError("Could not discover current-user-principal", "not_found");
       }
+      this.client = client;
       const discovered: DiscoveredHomes = {
         principal_url: homes.principalUrl,
         calendar_home_url: homes.calendarHomeUrl,
@@ -205,6 +206,7 @@ export class DavAccountSync {
   private async fail(err: unknown, message: string): Promise<void> {
     if (!(err instanceof LockedError) && this.seal.available) {
       log.error({ err, accountId: this.accountId }, message);
+      this.client = null;
       await this.transitionState("error", failureOf(err));
       this.scheduleRetry();
       return;
@@ -219,6 +221,18 @@ export class DavAccountSync {
       log.warn({ accountId: this.accountId }, "The keeper cannot be reached, waiting for it");
     }
     await this.waitForKeys();
+  }
+
+  /**
+   * A write found that the server does not answer for the account. From here on it is retried
+   * as after any failed sync, and what is queued waits for that. During a sync there is
+   * nothing to do: it meets the same server and fails by itself.
+   */
+  serverAway(reason: unknown): void {
+    if (this.stopped || this.syncing || this.state !== "active" || reason === null) return;
+    this.fail(reason, "The DAV server does not answer").catch((err) =>
+      log.error({ err, accountId: this.accountId }, "Pausing a DAV account failed"),
+    );
   }
 
   /** The keys of a running account were dropped: end what is under way. */
@@ -456,6 +470,7 @@ export class DavAccountSync {
       { accountId: this.accountId, attempt: this.retryAttempt, delayMs: Math.round(delay) },
       "Scheduling DAV retry",
     );
+    if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (this.stopped) return;
@@ -465,7 +480,10 @@ export class DavAccountSync {
     }, delay);
   }
 
-  /** `error_count` climbs with every failure and resets when the account is active again. */
+  /**
+   * `error_count` climbs with every failure and resets when the account is active again.
+   * `waiting_since` says since when something entered here has not reached the server.
+   */
   private async transitionState(newState: DavAccountState, failure?: Failure): Promise<void> {
     const errorColumns = {
       state_error: this.seal.sealText("dav_account.state_error", failure?.text),
@@ -480,10 +498,18 @@ export class DavAccountSync {
             state: newState,
             ...errorColumns,
             ...(newState === "error"
-              ? { error_count: sql<number>`error_count + 1` }
+              ? {
+                  error_count: sql<number>`error_count + 1`,
+                  waiting_since: sql<Date | null>`(
+                    SELECT min(created_at) FROM dav_sync_queue
+                    WHERE account_id = ${this.accountId}
+                      AND status IN ('pending', 'processing', 'failed'))`,
+                }
               : newState === "active"
-                ? { error_count: 0 }
-                : {}),
+                ? { error_count: 0, waiting_since: null }
+                : newState === "disabled"
+                  ? { waiting_since: null }
+                  : {}),
           })
           .where("id", "=", this.accountId)
           .execute(),

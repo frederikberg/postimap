@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const syncCollectionMock = vi.fn();
+const propfindMock = vi.fn();
 
 vi.mock("tsdav", () => ({
   syncCollection: (...args: unknown[]) => syncCollectionMock(...args),
-  propfind: vi.fn(),
+  propfind: (...args: unknown[]) => propfindMock(...args),
   davRequest: vi.fn(),
   createObject: vi.fn(),
   updateObject: vi.fn(),
@@ -107,5 +108,20 @@ describe("DavClient.syncCollectionReport", () => {
     expect(result.tokenInvalid).toBe(true);
     expect(result.entries).toEqual([]);
     expect(result.syncToken).toBeNull();
+  });
+});
+
+describe("an answer that is no DAV answer", () => {
+  test.each([
+    [503, false],
+    [404, false],
+    [200, true],
+  ])("status %i is never an empty listing", async (status, ok) => {
+    // What tsdav makes of an error or a web page in place of a multistatus.
+    propfindMock.mockResolvedValue([
+      { href: collectionUrl, ok, status, statusText: "", raw: "<html>Maintenance</html>" },
+    ]);
+    await expect(client().listEtags(collectionUrl)).rejects.toThrow(String(status));
+    await expect(client().listCollections(collectionUrl, "calendar")).rejects.toThrow();
   });
 });

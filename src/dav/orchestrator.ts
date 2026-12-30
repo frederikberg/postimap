@@ -56,6 +56,7 @@ export class DavOrchestrator {
       (accountId) => this.getClientForAccount(accountId),
       this.config.OUTBOUND_POLL_SECONDS * 1_000,
       this.vault.seal,
+      (accountId, reason) => this.accounts.get(accountId)?.serverAway(reason),
     );
     await this.outboundProcessor.start();
 
@@ -230,10 +231,7 @@ export class DavOrchestrator {
       .catch((err) => log.error({ err, accountId }, "DAV account sync start failed"));
   }
 
-  private getClientForAccount(accountId: string): DavClient {
-    const accountSync = this.accounts.get(accountId);
-    const client = accountSync?.getClient();
-    if (!client) throw new Error(`No DavClient for account ${accountId}`);
-    return client;
+  private getClientForAccount(accountId: string): DavClient | null {
+    return this.accounts.get(accountId)?.getClient() ?? null;
   }
 }
