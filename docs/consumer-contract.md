@@ -869,7 +869,8 @@ object in it. No row delete, no re-parenting, no change of `slug`.
 One row per write the server refused for good while it was answering otherwise. `detail` is
 `{"attempted", "attempts", "summary"}`; `summary` is the event's title, the contact's name or
 the collection's name as the consumer wrote it. A refused object stays in `dav_objects` with the
-consumer's `data`, also one the server never had: writing `data` once more queues a new attempt.
+consumer's `data`, also one the server never had: writing `data` once more, changed or not,
+queues a new attempt.
 Two exceptions: with `reverted_at` set the server's version is in the row, and a new object
 whose UID the server holds already is removed, the server's own being mirrored beside it.
 
