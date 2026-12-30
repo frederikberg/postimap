@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- A message's `envelope` carries `names`, the name each recipient was written with, by address, so that a list of sent mail can name people without opening anything else
 - `messages.removed_at` says when the mail server had carried out a removal the consumer asked for. Until then a consumer could only wait and conclude it from the lack of a failure, which is wrong while an account is locked
 
 ### Changed

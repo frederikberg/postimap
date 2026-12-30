@@ -9,7 +9,7 @@ import { createLogger } from "../util/logger.js";
 import { sanitizeNulBytesDeep } from "../util/sanitize.js";
 import { formatUidSet } from "../util/uid-set.js";
 import { markColumns, sealKeywords } from "./flags.js";
-import { type ParsedAttachment, parseMessage } from "./mime-parser.js";
+import { namesByAddress, type ParsedAttachment, parseMessage } from "./mime-parser.js";
 import { settleMovedUids } from "./moved-uid.js";
 import { resolveThreadId } from "./threading.js";
 
@@ -234,6 +234,13 @@ async function readMessage(msg: Fetched) {
       cc: parsed?.cc ?? extractEnvelopeAddrs(msg.envelope?.cc),
       bcc: parsed?.bcc ?? extractEnvelopeAddrs(msg.envelope?.bcc),
       reply_to: parsed?.replyTo ?? msg.envelope?.replyTo?.[0]?.address ?? null,
+      names:
+        parsed?.names ??
+        namesByAddress([
+          ...(msg.envelope?.to ?? []),
+          ...(msg.envelope?.cc ?? []),
+          ...(msg.envelope?.bcc ?? []),
+        ]),
       snippet: snippetOf(parsed?.bodyText ?? null),
     },
     bodyText: parsed?.bodyText ?? null,
