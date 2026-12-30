@@ -1063,12 +1063,21 @@ const TRIGGER_FUNCTIONS = [
     $$`,
 
   // The same content sealed again is other bytes. A write whose digest equals the stored
-  // one keeps the stored bytes, so that it changes nothing and sets nothing off.
+  // one keeps the stored bytes, so that it changes nothing and sets nothing off. Except for
+  // content the server refused last: a consumer writing it once more is trying again.
   `
-    CREATE FUNCTION trg_dav_object_same_data() RETURNS trigger LANGUAGE plpgsql AS $$
+    CREATE FUNCTION trg_dav_object_same_data() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
     BEGIN
       IF NOT (${REKEY}) AND NEW.data_digest = OLD.data_digest THEN
         NEW.data := OLD.data;
+        IF NOT (${SYNC_WRITER}) AND (
+          SELECT status FROM dav_sync_queue WHERE object_id = NEW.id AND action = 'put'
+          ORDER BY id DESC LIMIT 1
+        ) = 'dead' THEN
+          INSERT INTO dav_sync_queue (account_id, collection_id, object_id, action, payload)
+          VALUES (NEW.account_id, NEW.collection_id, NEW.id, 'put',
+                  jsonb_build_object('href', encode(NEW.href, 'hex'), 'etag', NEW.etag));
+        END IF;
       END IF;
       RETURN NEW;
     END
