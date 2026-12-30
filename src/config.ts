@@ -80,6 +80,7 @@ const PostImapConfigSchema = z.object({
     audit_days: z.number().int().positive(),
     notifications_days: z.number().int().positive(),
     journal_days: z.number().int().positive(),
+    clear_outbox_after_days: z.number().int().positive(),
     purge_dav_objects_after_days: z.number().int().positive(),
     purge_dav_collections_after_days: z.number().int().positive(),
   }),

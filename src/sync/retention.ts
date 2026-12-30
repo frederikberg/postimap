@@ -16,6 +16,7 @@ export interface RetentionConfig {
   auditDays: number;
   notificationsDays: number;
   journalDays: number;
+  clearOutboxAfterDays: number;
 }
 
 export interface PurgeResult {
@@ -25,6 +26,7 @@ export interface PurgeResult {
   auditDeleted: number;
   notificationsDeleted: number;
   journalDeleted: number;
+  outboxCleared: number;
 }
 
 function daysAgo(days: number): Date {
@@ -206,6 +208,10 @@ export async function purgeExpired(
 
   throwIfAborted(signal);
 
+  const outboxCleared = await clearOutbox(db, daysAgo(config.clearOutboxAfterDays), signal);
+
+  throwIfAborted(signal);
+
   // The function remembers, per account, how far it cleared, which is how a reader that
   // stopped before that point learns that it missed lines.
   const purged = await sql<{ removed: string }>`
@@ -220,11 +226,57 @@ export async function purgeExpired(
     auditDeleted,
     notificationsDeleted,
     journalDeleted,
+    outboxCleared,
   };
   if (Object.values(result).some((n) => n > 0)) {
     log.info(result, "Retention purge complete");
   }
   return result;
+}
+
+/** Each of these can hold tens of megabytes of files. */
+const CLEAR_BATCH_SIZE = 20;
+
+/**
+ * Empties outbox rows finished before `cutoff`: a sent mail is in the Sent folder, and what was
+ * put back is in its folder. The row itself stays with its status, since a consumer asks it
+ * whether something was sent long after that. One with a notification nobody acknowledged keeps
+ * its content, however old: a mail that was not sent, or not filed, is in no other place.
+ */
+async function clearOutbox(
+  db: Kysely<Database>,
+  cutoff: Date,
+  signal?: AbortSignal,
+): Promise<number> {
+  let total = 0;
+  while (true) {
+    throwIfAborted(signal);
+    const count = await withSyncWriter(db, async (trx) => {
+      const rows = await sql<{ id: string }>`
+        SELECT o.id FROM outbox o
+        WHERE o.cleared_at IS NULL AND o.status IN ('sent', 'dead') AND o.updated_at < ${cutoff}
+          AND NOT EXISTS (
+            SELECT 1 FROM sync_notifications n
+            WHERE n.outbox_id = o.id
+              AND (n.acknowledged_at IS NULL OR n.acknowledged_at >= ${cutoff})
+          )
+        ORDER BY o.updated_at
+        LIMIT ${sql.lit(CLEAR_BATCH_SIZE)}
+        FOR UPDATE OF o SKIP LOCKED
+      `.execute(trx);
+      const ids = rows.rows.map((row) => row.id);
+      if (ids.length === 0) return 0;
+      await trx.deleteFrom("outbox_attachments").where("outbox_id", "in", ids).execute();
+      await trx
+        .updateTable("outbox")
+        .set({ draft: null, raw_source: null, cleared_at: new Date() })
+        .where("id", "in", ids)
+        .execute();
+      return ids.length;
+    });
+    total += count;
+    if (count < CLEAR_BATCH_SIZE) return total;
+  }
 }
 
 /**

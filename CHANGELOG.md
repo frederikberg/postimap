@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A message's `envelope` carries `names`, the name each recipient was written with, by address, so that a list of sent mail can name people without opening anything else
 - `messages.removed_at` says when the mail server had carried out a removal the consumer asked for. Until then a consumer could only wait and conclude it from the lack of a failure, which is wrong while an account is locked
 
+- `messages.arrived_at`: when the mail server took a message. `received_at` is the date its sender wrote, which says nothing about whether a mail is new
+- A finished `outbox` row is emptied `retention.clear_outbox_after_days` (14) after it was sent or given up, and `cleared_at` says so. Every sent mail was kept a second time for good, files included. A row with a notification nobody acknowledged keeps its content
 - `dav_accounts.waiting_since` says since when something a consumer wrote waits for a calendar server that does not answer
 - The `detail` of a `dav_notifications` row names the event, contact or collection it is about (`summary`)
 

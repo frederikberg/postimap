@@ -348,6 +348,9 @@ The consumer may delete rows.
 | `created_at` | readable | read | When the row was written. |
 | `updated_at` | readable | read | When the row last changed. |
 
+- `received_at` is what a sender wrote and can be hours or years off. `arrived_at` is the mail
+  server's own date (`INTERNALDATE`), or the topmost `Received` header where that is earlier: a
+  program that copies old mail into a folder without its date has it filed as of now.
 - `envelope` is `{"subject", "from", "to", "cc", "bcc", "reply_to", "names", "snippet"}`: `subject`,
   `from` and `reply_to` are header text or null; `to`, `cc`, `bcc` are lists of addresses;
   `names` maps each address of those three that was written with a name to that name, and is
@@ -517,6 +520,11 @@ know what changed reads the journal.
 - `sent_msg_key` is the `msg_key` the message has in `messages` once it syncs back.
 - `replaces_message_id` names a message this row supersedes; it is removed after the
   replacement is on the server.
+- **A finished row is emptied and stays.** `retention.clear_outbox_after_days` after it ended as
+  `sent` or `dead`, `draft`, `raw_source` and its attachments go and `cleared_at` is set. Its
+  status, class and `sent_message_id` remain for good, so a consumer can always tell what became
+  of something it asked for, and never has to send again to be sure. A row with a notification
+  that is not acknowledged keeps everything, however old: its text may be in no other place.
 
 ### `outbox_attachments`
 

@@ -70,6 +70,7 @@ const orchestratorConfig = {
     auditDays: 90,
     notificationsDays: 90,
     journalDays: 30,
+    clearOutboxAfterDays: 14,
   },
   // Long enough that no test run trips a real purge cycle -- retention itself is covered
   // in tests/integration/pg/retention.test.ts.

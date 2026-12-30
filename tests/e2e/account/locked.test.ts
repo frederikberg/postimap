@@ -34,6 +34,7 @@ const config = {
     auditDays: 90,
     notificationsDays: 90,
     journalDays: 30,
+    clearOutboxAfterDays: 14,
   },
   RETENTION_INTERVAL_HOURS: 24,
 };

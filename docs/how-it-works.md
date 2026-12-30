@@ -146,7 +146,9 @@ Concurrency, a per-minute start rate and a per-half deadline bound it (`probe.*`
 
 A periodic job hard-deletes expunged messages, long-tombstoned folders, and old `sync_queue` and
 `sync_audit` rows past their configured windows (`retention.*` in
-[`config/config.yaml`](../config/config.yaml)). Without it the mirror grows forever.
+[`config/config.yaml`](../config/config.yaml)). Without it the mirror grows forever. The same job
+empties finished `outbox` rows, whose mail is in the Sent folder by then; the rows stay, and those
+with a notification nobody acknowledged keep their content.
 
 ## Tables
 
