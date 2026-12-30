@@ -209,6 +209,11 @@ describe("E2E: what the calendar server refuses is told of and stays", () => {
     await new Promise((resolve) => setTimeout(resolve, 2_500));
     expect((await live()).map((row) => row.id)).toContain(id);
 
+    // Saved once more as it is: that is a person trying again.
+    await change(id, sampleEvent("new", "Dentist"));
+    await waitFor(async () => (await notices()).length === 2, { timeout: 15_000 });
+    expect((await live()).map((row) => row.id)).toContain(id);
+
     relay.onRequest(null);
     await change(id, sampleEvent("new", "Dentist at five"));
     await waitFor(async () => (await onServer(calendar, "calendar")).includes("Dentist at five"), {
