@@ -86,6 +86,7 @@ export interface MessageTable {
   raw_source: Sealed | null;
   raw_source_digest: Digest | null;
   received_at: Date | null;
+  arrived_at: Generated<Date>;
   size_bytes: number | null;
   modseq: string | null;
   is_truncated: Generated<boolean>;
@@ -201,6 +202,7 @@ export interface OutboxTable {
   sent_message_id: Sealed | null;
   sent_msg_key: BlindHash | null;
   sent_at: Date | null;
+  cleared_at: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
@@ -236,6 +238,7 @@ export interface DavAccountTable {
   has_calendars: Generated<boolean>;
   has_addressbooks: Generated<boolean>;
   last_polled_at: Date | null;
+  waiting_since: Date | null;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }

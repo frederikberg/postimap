@@ -8,6 +8,8 @@ import {
   updateObject,
 } from "tsdav";
 import { Agent, type Dispatcher, fetch as undiciFetch } from "undici";
+import type { ErrorClass } from "../db/schema.js";
+import { type Failure, OperationError } from "../util/failure.js";
 import { createLogger } from "../util/logger.js";
 
 const log = createLogger("dav-client");
@@ -42,6 +44,49 @@ export interface DavClientOptions {
   password: string;
   tlsRejectUnauthorized: boolean;
   requestTimeoutMs: number;
+}
+
+/** What a server's refusal by status code amounts to. */
+export function refusal(what: string, status: number): Failure {
+  const classes: Record<number, ErrorClass> = {
+    401: "sign_in_refused",
+    403: "server_refused",
+    404: "not_found",
+    409: "conflict",
+    412: "conflict",
+    413: "too_large",
+    // A proxy in front of a server that is gone, or the server in maintenance.
+    502: "host_unreachable",
+    503: "host_unreachable",
+    504: "host_unreachable",
+  };
+  return {
+    text: `${what} returned HTTP ${status}`,
+    errorClass: classes[status] ?? "server_refused",
+  };
+}
+
+/**
+ * The answer to a question about what the server holds, or an error. tsdav hands a 503, a
+ * proxy's 404 or a maintenance page over as one more result; read as a listing that is
+ * "nothing there", and everything mirrored would count as removed.
+ */
+function listing(what: string, res: DAVResponse[]): DAVResponse[] {
+  if (isMultistatus(res)) return res;
+  const { text, errorClass } = refusal(what, res[0]?.status ?? 0);
+  throw new OperationError(text, errorClass);
+}
+
+/** As {@link listing}, for one resource, where 404 is an answer: null. */
+function resource(what: string, res: DAVResponse[]): DAVResponse | null {
+  if (!isMultistatus(res) && (res[0]?.status === 404 || res[0]?.status === 410)) return null;
+  const [first] = listing(what, res);
+  return first?.ok ? first : null;
+}
+
+function isMultistatus(res: DAVResponse[]): boolean {
+  const raw = res[0]?.raw as { multistatus?: unknown } | undefined;
+  return typeof raw === "object" && raw !== null && "multistatus" in raw;
 }
 
 /** A prop tree the way tsdav expects it: element name -> nested prop tree (or {} for a leaf). */
@@ -130,7 +175,10 @@ export class DavClient {
 
   /** current-user-principal, resolved to an absolute URL. */
   async currentUserPrincipal(): Promise<string | null> {
-    const res = await this.propfind(this.options.baseUrl, { "d:current-user-principal": {} }, "0");
+    const res = listing(
+      "Asking for the principal",
+      await this.propfind(this.options.baseUrl, { "d:current-user-principal": {} }, "0"),
+    );
     const href = extractHref(res[0]?.props, "currentUserPrincipal");
     return href ? this.resolve(href) : null;
   }
@@ -139,10 +187,13 @@ export class DavClient {
   async homeSets(
     principalUrl: string,
   ): Promise<{ calendarHome: string | null; addressbookHome: string | null }> {
-    const res = await this.propfind(
-      principalUrl,
-      { "c:calendar-home-set": {}, "card:addressbook-home-set": {} },
-      "0",
+    const res = listing(
+      "Asking for the homes",
+      await this.propfind(
+        principalUrl,
+        { "c:calendar-home-set": {}, "card:addressbook-home-set": {} },
+        "0",
+      ),
     );
     const props = res[0]?.props as Record<string, unknown> | undefined;
     const calHref = extractHref(props, "calendarHomeSet");
@@ -177,7 +228,7 @@ export class DavClient {
     );
 
     const entries: CollectionEntry[] = [];
-    for (const r of res) {
+    for (const r of listing("Listing the collections", res)) {
       if (!r.ok) continue;
       if (!hasHref(r)) continue;
       const props = r.props as Record<string, unknown>;
@@ -232,7 +283,7 @@ export class DavClient {
 
     const entries: SyncCollectionEntry[] = [];
     let token: string | null = null;
-    for (const r of res) {
+    for (const r of listing("Asking for changes", res)) {
       const raw = r.raw as { multistatus?: { syncToken?: string } } | undefined;
       const t = raw?.multistatus?.syncToken;
       if (typeof t === "string") token = t;
@@ -253,7 +304,7 @@ export class DavClient {
   async listEtags(collectionUrl: string): Promise<Map<string, string>> {
     const res = await this.propfind(collectionUrl, { "d:getetag": {} }, "1");
     const out = new Map<string, string>();
-    for (const r of res) {
+    for (const r of listing("Listing the entries", res)) {
       if (!r.ok) continue;
       if (!hasHref(r)) continue;
       if (this.isSelf(r, collectionUrl)) continue;
@@ -266,15 +317,14 @@ export class DavClient {
   /** The etag of one resource, or null when it does not exist. */
   async getEtag(url: string): Promise<string | null> {
     const res = await this.propfind(url, { "d:getetag": {} }, "0");
-    const first = res[0];
-    if (!first?.ok) return null;
-    return asString((first.props as Record<string, unknown> | undefined)?.getetag);
+    const found = resource("Asking for an entry", res);
+    return asString((found?.props as Record<string, unknown> | undefined)?.getetag);
   }
 
   /** Whether a resource (object or collection) exists on the server. */
   async exists(url: string): Promise<boolean> {
     const res = await this.propfind(url, { "d:resourcetype": {} }, "0");
-    return res[0]?.ok === true;
+    return resource("Asking for a collection", res) !== null;
   }
 
   /** calendar-multiget / addressbook-multiget REPORT, chunked by the caller. */
@@ -307,7 +357,7 @@ export class DavClient {
       fetch: davFetch,
     });
 
-    return res
+    return listing("Fetching entries", res)
       .filter((r) => hasHref(r) && !this.isSelf(r, collectionUrl))
       .map((r) => this.toEntry(r));
   }

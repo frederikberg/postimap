@@ -452,7 +452,12 @@
         },
         "received_at": {
           "form": "readable",
-          "reason": "When the message arrived. Lists are sorted by it.",
+          "reason": "The date the sender wrote into the message, or when it arrived if there is none. Lists are sorted by it.",
+          "consumer": ["select"]
+        },
+        "arrived_at": {
+          "form": "readable",
+          "reason": "When the message arrived at the mail server. Whether mail is new or late is told by it.",
           "consumer": ["select"]
         },
         "size_bytes": {
@@ -912,6 +917,11 @@
           "reason": "When it was sent.",
           "consumer": ["select"]
         },
+        "cleared_at": {
+          "form": "readable",
+          "reason": "When the content of a finished entry was removed. The row stays, so that nothing is sent twice.",
+          "consumer": ["select"]
+        },
         "created_at": {
           "form": "readable",
           "reason": "When the row was written.",
@@ -1107,6 +1117,11 @@
         "last_polled_at": {
           "form": "readable",
           "reason": "When the server was last asked for changes.",
+          "consumer": ["select"]
+        },
+        "waiting_since": {
+          "form": "readable",
+          "reason": "Since when something entered here has been waiting for the server. Empty while the server answers.",
           "consumer": ["select"]
         },
         "created_at": {

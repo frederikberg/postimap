@@ -122,6 +122,7 @@ const TABLES = [
       raw_source         sealed,
       raw_source_digest  digest,
       received_at        TIMESTAMPTZ,
+      arrived_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       size_bytes         INTEGER,
       modseq             BIGINT,
       is_truncated       BOOLEAN NOT NULL DEFAULT false,
@@ -247,13 +248,19 @@ const TABLES = [
       sent_message_id      sealed,
       sent_msg_key         blind_hash,
       sent_at              TIMESTAMPTZ,
+      cleared_at           TIMESTAMPTZ,
       created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
       CHECK ((error IS NULL) = (error_class IS NULL)),
       CHECK ((sent_message_id IS NULL) = (sent_msg_key IS NULL)),
       CONSTRAINT outbox_content_for_kind
-        CHECK (CASE WHEN kind = 'append' THEN raw_source IS NOT NULL ELSE draft IS NOT NULL END)
+        CHECK (CASE WHEN cleared_at IS NOT NULL
+                      THEN draft IS NULL AND raw_source IS NULL AND status IN ('sent', 'dead')
+                    WHEN kind = 'append' THEN raw_source IS NOT NULL
+                    ELSE draft IS NOT NULL END)
     )`,
+  `CREATE INDEX idx_outbox_to_clear ON outbox(updated_at)
+     WHERE cleared_at IS NULL AND status IN ('sent', 'dead')`,
   `CREATE INDEX idx_outbox_pending ON outbox(account_id, status, next_retry_at)
      WHERE status IN ('pending', 'failed')`,
 
@@ -303,6 +310,7 @@ const TABLES = [
       has_calendars      BOOLEAN NOT NULL DEFAULT false,
       has_addressbooks   BOOLEAN NOT NULL DEFAULT false,
       last_polled_at     TIMESTAMPTZ,
+      waiting_since      TIMESTAMPTZ,
       created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
       CHECK ((state_error IS NULL) = (state_error_class IS NULL))
