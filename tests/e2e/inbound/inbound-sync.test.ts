@@ -230,4 +230,47 @@ describe("E2E: inbound sync", () => {
     `;
     expect(attachmentRows).toHaveLength(0);
   });
+
+  const MINUTE = 60_000;
+  test.each([
+    // Written in the morning, held back on the way, taken by the mail server just now.
+    { name: "held back on its way", written: 180, stamps: [10, 175], filed: 10, arrived: 10 },
+    // Another program copied it here without its date: the server files it as of now.
+    {
+      name: "an old one copied here",
+      written: 90_000,
+      stamps: [89_990, 89_995],
+      filed: 0,
+      arrived: 89_990,
+    },
+    { name: "one that names no server", written: 180, stamps: [], filed: 20, arrived: 20 },
+  ])("arrived_at is when the mail server took a mail: $name", async (mail) => {
+    const at = (minutes: number) =>
+      new Date(Math.floor(Date.now() / 1000) * 1000 - minutes * MINUTE);
+    const [arrived, written] = [at(mail.arrived), at(mail.written)];
+    const subject = `Arrival ${randomUUID().slice(0, 8)}`;
+    const stamps = mail.stamps.map(
+      (minutes, i) =>
+        `Received: from relay${i} by mx${i}.example.com\r\n (Postfix; TLS) id A${i};\r\n` +
+        ` ${at(minutes).toUTCString().replace("GMT", "+0000")} (UTC)\r\n`,
+    );
+    const raw = `${stamps.join("")}From: a@example.com\r\nTo: b@example.com\r\nSubject: ${subject}\r\nDate: ${written.toUTCString()}\r\nMessage-ID: <${randomUUID()}@example.com>\r\n\r\nHello\r\n`;
+    const client = await connectImap({ user: ctx.testEmail, password: ctx.testPassword });
+    try {
+      await client.append("INBOX", Buffer.from(raw), [], mail.filed ? at(mail.filed) : undefined);
+    } finally {
+      await client.logout();
+    }
+    await ctx.imapClient.disconnect();
+    await ctx.imapClient.connect();
+    const sync = new InboundSync(ctx.imapClient, ctx.db, sealOf(ctx.accountId), testCapabilities);
+    expect((await sync.syncFolder(ctx.folderId, "INBOX")).errors).toEqual([]);
+
+    const [row] = await ctx.pgSql`
+      SELECT received_at, arrived_at FROM messages
+      WHERE id = ANY(${await withSubject(ctx.pgSql, ctx.accountId, subject)})`;
+    expect(row.received_at).toEqual(written);
+    // The test took a moment since.
+    expect(Math.abs(row.arrived_at.getTime() - arrived.getTime())).toBeLessThan(5_000);
+  });
 });

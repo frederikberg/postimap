@@ -132,6 +132,7 @@ async function main(): Promise<void> {
         auditDays: config.retention.audit_days,
         notificationsDays: config.retention.notifications_days,
         journalDays: config.retention.journal_days,
+        clearOutboxAfterDays: config.retention.clear_outbox_after_days,
       },
       RETENTION_INTERVAL_HOURS: config.retention.interval_hours,
     },

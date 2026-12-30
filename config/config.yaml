@@ -130,6 +130,11 @@ retention:
   # unacknowledged notification is never removed by age -- it is the only record a
   # consumer has that one of its writes never reached the server
   notifications_days: 90
+  # Clear the content of a finished outbox row (text, recipients, files) this many days after it
+  # was sent or given up. The mail itself is in the Sent folder. The row stays, without content,
+  # and one that still has an unacknowledged notification keeps everything: its text may be in no
+  # other place
+  clear_outbox_after_days: 14
   # Clear journal lines this many days after they were written. A consumer that has not read
   # them by then is told so (journal_cursor_state) and starts over from the tables
   journal_days: 30

@@ -41,6 +41,7 @@ const config: RetentionConfig = {
   auditDays: 90,
   notificationsDays: 90,
   journalDays: 30,
+  clearOutboxAfterDays: 14,
 };
 
 function daysAgo(days: number): Date {
@@ -269,6 +270,64 @@ describe("PG Integration: retention purge", () => {
 
     const remaining = await pgSql`SELECT id FROM sync_audit WHERE account_id = ${accountId}`;
     expect(remaining).toHaveLength(1);
+  });
+
+  test("clears what a finished outbox row holds, and keeps the row", async () => {
+    // The trigger stamps updated_at on every write of a row.
+    await pgSql`ALTER TABLE outbox DISABLE TRIGGER USER`;
+    const row = async (
+      status: string,
+      finished: number,
+      notice?: { acknowledged: number | null },
+      kind = "send",
+    ) => {
+      const id = randomUUID();
+      const content = kind === "append" ? { raw_source: Buffer.from("x") } : { subject: "Lunch" };
+      await pgSql`INSERT INTO outbox ${pgSql(sealRow("outbox", { id, account_id: accountId, kind, status, updated_at: daysAgo(finished), ...content }))}`;
+      await pgSql`INSERT INTO outbox_attachments ${pgSql({
+        outbox_id: id,
+        meta: sealOf(accountId).sealJson("outbox_attachment.meta", { filename: "a.pdf" }),
+        data: sealOf(accountId).seal("attachment.data", Buffer.from("x")),
+      })}`;
+      if (notice) {
+        const acknowledged = notice.acknowledged === null ? null : daysAgo(notice.acknowledged);
+        await pgSql`INSERT INTO sync_notifications (account_id, action, outbox_id, acknowledged_at)
+                    VALUES (${accountId}, 'send', ${id}, ${acknowledged})`;
+      }
+      return id;
+    };
+    const cleared = [
+      await row("sent", 15),
+      await row("sent", 15, undefined, "draft"),
+      await row("sent", 15, undefined, "append"),
+      await row("dead", 40, { acknowledged: 15 }),
+    ];
+    const kept = [
+      await row("sent", 13),
+      await row("failed", 15),
+      await row("pending", 15),
+      // Nobody has said yet that they saw it: the text is in no other place.
+      await row("dead", 400, { acknowledged: null }),
+      await row("sent", 400, { acknowledged: null }),
+      await row("dead", 40, { acknowledged: 13 }),
+    ];
+
+    expect((await purgeExpired(db, config)).outboxCleared).toBe(cleared.length);
+    expect((await purgeExpired(db, config)).outboxCleared).toBe(0);
+
+    const rows = await pgSql`
+      SELECT id, status, cleared_at IS NOT NULL AS cleared,
+             draft IS NULL AND raw_source IS NULL AS empty,
+             (SELECT count(*)::int FROM outbox_attachments a WHERE a.outbox_id = o.id) AS files
+      FROM outbox o`;
+    const found = new Map(rows.map((r) => [r.id, r]));
+    for (const id of cleared) {
+      expect(found.get(id)).toMatchObject({ cleared: true, empty: true, files: 0 });
+    }
+    for (const id of kept) {
+      expect(found.get(id)).toMatchObject({ cleared: false, empty: false, files: 1 });
+    }
+    await pgSql`ALTER TABLE outbox ENABLE TRIGGER USER`;
   });
 
   test("paginates past a single batch (bulk expunged messages all get purged)", async () => {
