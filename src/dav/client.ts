@@ -381,7 +381,7 @@ export class DavClient {
         body: {
           mkcalendar: {
             _attributes: { "xmlns:d": "DAV:", "xmlns:c": "urn:ietf:params:xml:ns:caldav" },
-            set: { prop: { "d:displayname": displayName } },
+            "d:set": { "d:prop": { "d:displayname": displayName } },
           },
         },
       },
