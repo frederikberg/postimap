@@ -17,7 +17,10 @@ export interface ParsedMessage {
   bodyText: string | null;
   bodyHtml: string | null;
   rawHeaders: Record<string, string>;
+  /** The `Date` header: when its sender says it was written. */
   receivedAt: Date | null;
+  /** When the last server on its way took it, by the topmost `Received` header. */
+  takenAt: Date | null;
   attachments: ParsedAttachment[];
 }
 
@@ -143,6 +146,13 @@ function headerLineText(line: string): string {
     .trim();
 }
 
+function takenAt(headerLines: ReadonlyArray<{ key: string; line: string }>): Date | null {
+  const stamp = headerLines.find(({ key }) => key === "received")?.line;
+  if (!stamp?.includes(";")) return null;
+  const at = new Date(stamp.slice(stamp.lastIndexOf(";") + 1).trim());
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
 /**
  * Convert the parsed headers to a plain JSON object keyed by lower-case header name.
  *
@@ -222,6 +232,7 @@ export async function parseMessage(rawSource: Buffer): Promise<ParsedMessage> {
     bodyHtml: parsed.html === false ? null : (parsed.html ?? null),
     rawHeaders: headersToRecord(parsed.headers, parsed.headerLines),
     receivedAt: parsed.date ?? null,
+    takenAt: takenAt(parsed.headerLines),
     attachments: parsed.attachments.map((att) => ({
       filename: att.filename ?? null,
       contentType: mediaType(att.contentType),

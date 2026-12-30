@@ -78,6 +78,7 @@ const RETENTION = {
   auditDays: 90,
   notificationsDays: 90,
   journalDays: 30,
+  clearOutboxAfterDays: 14,
 };
 
 const MAIL_CONFIG = {

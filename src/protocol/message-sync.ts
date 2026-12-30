@@ -210,6 +210,15 @@ const COMPRESSED_TYPES =
 
 type Fetched = import("imapflow").FetchMessageObject;
 
+/**
+ * When the message arrived. The server's own date, unless a program copied an old message here
+ * without its date: the server then files it as of now, and its `Received` header still tells.
+ */
+function arrivalOf(msg: Fetched, takenAt: Date | null): Date {
+  const filed = msg.internalDate ? new Date(msg.internalDate) : new Date();
+  return takenAt !== null && takenAt < filed ? takenAt : filed;
+}
+
 /** A message with every column's content worked out, before anything is sealed. */
 async function readMessage(msg: Fetched) {
   let parsed: Awaited<ReturnType<typeof parseMessage>> | null = null;
@@ -250,6 +259,7 @@ async function readMessage(msg: Fetched) {
   return {
     ...texts,
     receivedAt: parsed?.receivedAt ?? (msg.internalDate ? new Date(msg.internalDate) : null),
+    arrivedAt: arrivalOf(msg, parsed?.takenAt ?? null),
     attachments: parsed?.attachments ?? [],
   };
 }
@@ -277,6 +287,7 @@ function sealContent(
     raw_source: source ? seal.seal("message.raw_source", source) : null,
     raw_source_digest: source ? seal.digest("message.raw_source", source) : null,
     received_at: content.receivedAt,
+    arrived_at: content.arrivedAt,
     size_bytes: msg.size ?? null,
     is_truncated: truncated,
   };
