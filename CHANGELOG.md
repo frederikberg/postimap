@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-31
+
 ### Added
 - A calendar created through `dav_collections` carries the name it was given on Radicale too: `MKCALENDAR` names its `set` and `prop` elements in the DAV namespace
 - A message's `envelope` carries `names`, the name each recipient was written with, by address, so that a list of sent mail can name people without opening anything else
