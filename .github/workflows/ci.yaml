@@ -19,10 +19,9 @@ permissions:
   contents: read
 
 env:
-  # The keeper suite builds its image from this branch of the public
-  # frederikberg/mail-verdict repository; the branch becomes a release tag
-  # once the keeper is released.
-  KEEPER_BRANCH: v11
+  # The keeper suite builds its image from this release tag of the public
+  # frederikberg/mail-verdict repository.
+  KEEPER_REF: keeper-v1.0.0
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -169,7 +168,7 @@ jobs:
           wait
       - name: Build the keeper image
         run: |
-          git clone --depth 1 --branch "$KEEPER_BRANCH" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
+          git clone --depth 1 --branch "$KEEPER_REF" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
           docker build -t postimap-keeper-ci "$RUNNER_TEMP/mail-verdict/keeper"
       - run: npm run test:keeper
         env:
@@ -195,7 +194,7 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Build the keeper image
         run: |
-          git clone --depth 1 --branch "$KEEPER_BRANCH" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
+          git clone --depth 1 --branch "$KEEPER_REF" https://github.com/frederikberg/mail-verdict.git "$RUNNER_TEMP/mail-verdict"
           docker build -t keeper:ci "$RUNNER_TEMP/mail-verdict/keeper"
       - name: Start it and wait until it is ready
         run: |
