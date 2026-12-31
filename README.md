@@ -24,8 +24,8 @@ read and the mail server sees `\Seen`; new mail arrives and a row appears. PostI
 protocols in the background.
 
 What a person would recognise as theirs (subjects, addresses, texts, attachments, folder names,
-passwords, events, contacts) is encrypted before it is written, with keys that only the person can
-unlock. The database shows the shape of a mailbox: how many messages, when, how large, read or not.
+passwords, events, contacts) is encrypted before it is written, with keys of that person, which open
+only through something they hold, or through what the consumer keeps for them. The database shows the shape of a mailbox: how many messages, when, how large, read or not.
 
 ## Why
 
