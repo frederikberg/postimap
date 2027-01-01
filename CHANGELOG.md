@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.2] - 2027-01-02
+
+### Changed
+- imapflow 2.15.3: a mail server's answer made of very many tiny parts can no longer take the process's time and memory without limit
+
 ## [2.0.1] - 2027-01-02
 
 ### Changed
