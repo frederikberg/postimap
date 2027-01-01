@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [2.0.1] - 2027-01-02
+
+### Changed
+- imapflow 2.15: a message is handed to the mail server only after the server asked for it, and the `ID` command names the operating system and its version, as Yahoo asks of clients
+
+### Fixed
+- mailparser 3.15.17: an address whose encoded domain is too long to exist stays as it was written instead of turning into unreadable characters, and a mail with very many inline images is read in one pass
+
 ## [2.0.0] - 2026-12-31
 
 ### Added
