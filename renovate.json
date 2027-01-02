@@ -12,6 +12,7 @@
   },
   "osvVulnerabilityAlerts": true,
   "labels": ["dependencies", "renovate"],
+  "ignorePaths": ["**/node_modules/**"],
   "customManagers": [
     {
       "customType": "regex",
@@ -19,6 +20,13 @@
       "matchStrings": [
         "new (?:PostgreSqlContainer|GenericContainer)\\(\"(?<depName>[^:\"]+):(?<currentValue>[^\"]+)\"\\)"
       ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The same images, pulled ahead of the tests in the workflows",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["docker pull (?<depName>[^:\\s]+):(?<currentValue>[^\\s&]+)"],
       "datasourceTemplate": "docker"
     }
   ],

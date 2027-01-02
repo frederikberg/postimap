@@ -124,7 +124,7 @@ export default async function setup() {
 
   // No shell in this image, so an exec-based healthcheck can't probe HTTP readiness.
   // Callers poll the API directly instead (see createToxiproxyClient in chaos-helpers.ts).
-  let toxiproxyContainer = new GenericContainer("ghcr.io/shopify/toxiproxy:2.12.0")
+  let toxiproxyContainer = new GenericContainer("ghcr.io/shopify/toxiproxy:2.13.0")
     .withExposedPorts(8474, 21001, 23001)
     .withNetworkMode(SHARED_NETWORK)
     .withWaitStrategy(Wait.forHttp("/version", 8474));
@@ -135,7 +135,7 @@ export default async function setup() {
   // dispatched a message) with an HTTP API to assert on what it received. Accepts any
   // SMTP AUTH by default (MP_SMTP_AUTH_ACCEPT_ANY=1, MP_SMTP_AUTH_ALLOW_INSECURE=1) so
   // an account's smtp_user/smtp_password round-trip through a real AUTH exchange.
-  let mailpitContainer = new GenericContainer("axllent/mailpit:v1.28.3")
+  let mailpitContainer = new GenericContainer("axllent/mailpit:v1.35.2")
     .withExposedPorts(1025, 8025)
     .withNetworkMode(SHARED_NETWORK)
     .withWaitStrategy(Wait.forHttp("/readyz", 8025));
@@ -145,7 +145,7 @@ export default async function setup() {
   // CalDAV/CardDAV server for DAV tests. Ready in ~3s, no provisioning -- any Basic auth
   // credentials are accepted and the principal is auto-created on first request. "/"
   // redirects to "/.web", which is what makes 302 the ready signal rather than 200.
-  let radicaleContainer = new GenericContainer("tomsquest/docker-radicale:3.7.6.0")
+  let radicaleContainer = new GenericContainer("tomsquest/docker-radicale:3.9.4.0")
     .withExposedPorts(5232)
     .withNetworkMode(SHARED_NETWORK)
     .withWaitStrategy(Wait.forHttp("/", 5232).forStatusCodeMatching((code) => code === 302));
