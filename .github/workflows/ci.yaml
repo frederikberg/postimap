@@ -101,8 +101,8 @@ jobs:
         run: |
           docker pull postgres:18-alpine &
           docker pull dovecot/dovecot:2.4.5 &
-          docker pull axllent/mailpit:v1.28.3 &
-          docker pull tomsquest/docker-radicale:3.7.6.0 &
+          docker pull axllent/mailpit:v1.35.2 &
+          docker pull tomsquest/docker-radicale:3.9.4.0 &
           wait
       - run: npm run test:integration
         env:
@@ -128,8 +128,8 @@ jobs:
         run: |
           docker pull postgres:18-alpine &
           docker pull dovecot/dovecot:2.4.5 &
-          docker pull axllent/mailpit:v1.28.3 &
-          docker pull tomsquest/docker-radicale:3.7.6.0 &
+          docker pull axllent/mailpit:v1.35.2 &
+          docker pull tomsquest/docker-radicale:3.9.4.0 &
           wait
       # Files are dealt round-robin in size order, largest first, so every shard
       # gets a similar mix. Files within the project run serially, so the file
@@ -163,8 +163,8 @@ jobs:
         run: |
           docker pull postgres:18-alpine &
           docker pull dovecot/dovecot:2.4.5 &
-          docker pull axllent/mailpit:v1.28.3 &
-          docker pull tomsquest/docker-radicale:3.7.6.0 &
+          docker pull axllent/mailpit:v1.35.2 &
+          docker pull tomsquest/docker-radicale:3.9.4.0 &
           wait
       - name: Build the keeper image
         run: |
